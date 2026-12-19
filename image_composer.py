@@ -18,12 +18,13 @@ Usage:
     result = merge_photobooth("frame.png", ["p1.jpg", "p2.jpg"], layout)
 """
 
+import io
 import os
 import logging
 from datetime import datetime
 from typing import Optional
 
-from PIL import Image
+from PIL import Image, ImageCms, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,64 @@ def validate_layout_config(layout_config: dict, photo_count: int) -> None:
 # ---------------------------------------------------------------------------
 # Image Helpers
 # ---------------------------------------------------------------------------
+
+def _get_srgb_icc_bytes() -> bytes | None:
+    """สร้าง sRGB ICC profile bytes สำหรับฝังลงไฟล์ผลลัพธ์"""
+    try:
+        srgb_profile = ImageCms.createProfile("sRGB")
+        return ImageCms.ImageCmsProfile(srgb_profile).tobytes()
+    except Exception as e:
+        logger.debug("สร้าง sRGB ICC profile ไม่ได้: %s", e)
+        return None
+
+
+def _normalize_photo_srgb(img: Image.Image) -> Image.Image:
+    """แก้ทิศทางภาพจาก EXIF Orientation และแปลงสีเป็น sRGB (RGBA) อย่างปลอดภัย"""
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception as e:
+        logger.debug("ข้าม exif_transpose: %s", e)
+
+    icc_bytes = img.info.get("icc_profile")
+    if icc_bytes:
+        try:
+            src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+            srgb_profile = ImageCms.createProfile("sRGB")
+            src_cs = (getattr(src_profile.profile, "xcolor_space", "") or "").strip().upper()
+
+            if src_cs == "LAB" and img.mode == "LAB":
+                rgb_srgb = ImageCms.profileToProfile(
+                    img, src_profile, srgb_profile, outputMode="RGB"
+                )
+                return rgb_srgb.convert("RGBA")
+
+            if src_cs == "CMYK" or img.mode == "CMYK":
+                cmyk_img = img if img.mode == "CMYK" else img.convert("CMYK")
+                rgb_srgb = ImageCms.profileToProfile(
+                    cmyk_img, src_profile, srgb_profile, outputMode="RGB"
+                )
+                return rgb_srgb.convert("RGBA")
+
+            if img.mode in ("RGBA", "LA", "PA"):
+                rgba = img.convert("RGBA")
+                alpha = rgba.getchannel("A")
+                rgb = rgba.convert("RGB")
+                rgb_srgb = ImageCms.profileToProfile(
+                    rgb, src_profile, srgb_profile, outputMode="RGB"
+                )
+                rgb_srgb.putalpha(alpha)
+                return rgb_srgb
+
+            rgb = img.convert("RGB")
+            rgb_srgb = ImageCms.profileToProfile(
+                rgb, src_profile, srgb_profile, outputMode="RGB"
+            )
+            return rgb_srgb.convert("RGBA")
+        except Exception as e:
+            logger.warning("แปลง ICC profile เป็น sRGB ไม่สำเร็จ ใช้ fallback convert RGBA: %s", e)
+
+    return img.convert("RGBA")
+
 
 def _load_image(path: str, label: str = "image") -> Image.Image:
     """โหลดรูปภาพจาก path พร้อม error handling
@@ -291,7 +350,7 @@ def merge_photobooth(
 
     # ========== 2. Load Template ==========
     template = _load_image(template_image_path, label="template")
-    template = template.convert("RGBA")
+    template = _normalize_photo_srgb(template)
     canvas_width, canvas_height = template.size
     logger.info("Template size: %dx%d", canvas_width, canvas_height)
 
@@ -321,7 +380,7 @@ def merge_photobooth(
         )
 
         photo = _load_image(photo_path, label=f"photo[{photo_idx}]")
-        photo = photo.convert("RGBA")
+        photo = _normalize_photo_srgb(photo)
 
         # Resize + Crop ให้พอดี slot
         fitted = _fit_photo_to_slot(
@@ -359,11 +418,14 @@ def merge_photobooth(
     canvas = Image.alpha_composite(canvas, template)
     template.close()
     
-    # ปรับขนาดไฟล์สุดท้ายให้ได้มาตรฐานความละเอียด 300 DPI (4x6 นิ้ว) ตามทิศทางของภาพ (Portrait 1200x1800 หรือ Landscape 1800x1200)
-    target_size = (1800, 1200) if canvas.width > canvas.height else (1200, 1800)
-    if canvas.size != target_size:
-        logger.info("ปรับขนาดรูปผลลัพธ์เป็น %dx%d พิกเซล", target_size[0], target_size[1])
-        canvas = canvas.resize(target_size, Image.Resampling.LANCZOS)
+    # คงขนาดตาม Template จริงหาก >= 1200x1800 (รองรับ 2400x3600 ฯลฯ ในอนาคต)
+    # หาก Template เล็กกว่า 1200x1800 (หรือ 1800x1200 แนวนอน) ค่อยขยายให้ได้มาตรฐาน 300 DPI (4x6 นิ้ว)
+    min_w, min_h = (1800, 1200) if canvas.width > canvas.height else (1200, 1800)
+    if canvas.width < min_w or canvas.height < min_h:
+        logger.info("ปรับขนาดรูปผลลัพธ์เป็น %dx%d พิกเซล", min_w, min_h)
+        canvas = canvas.resize((min_w, min_h), Image.Resampling.LANCZOS)
+    else:
+        logger.info("คงขนาดรูปผลลัพธ์ตาม Template จริง: %dx%d พิกเซล", canvas.width, canvas.height)
         
     logger.info("Overlay template frame เรียบร้อย")
 
@@ -380,15 +442,30 @@ def merge_photobooth(
         output_filename = f"photobooth_{timestamp}.{ext}"
 
     output_path = os.path.join(output_dir, output_filename)
+    srgb_icc = _get_srgb_icc_bytes()
 
     try:
         if output_format == "JPEG":
             # JPEG ไม่รองรับ alpha → แปลงเป็น RGB ก่อน
             rgb_canvas = canvas.convert("RGB")
-            rgb_canvas.save(output_path, format="JPEG", quality=jpeg_quality)
+            save_kwargs = {"format": "JPEG", "quality": jpeg_quality, "dpi": (300, 300)}
+            if srgb_icc:
+                save_kwargs["icc_profile"] = srgb_icc
+            try:
+                rgb_canvas.save(output_path, **save_kwargs)
+            except Exception:
+                save_kwargs.pop("icc_profile", None)
+                rgb_canvas.save(output_path, **save_kwargs)
             rgb_canvas.close()
         else:
-            canvas.save(output_path, format="PNG")
+            save_kwargs = {"format": "PNG", "dpi": (300, 300)}
+            if srgb_icc:
+                save_kwargs["icc_profile"] = srgb_icc
+            try:
+                canvas.save(output_path, **save_kwargs)
+            except Exception:
+                save_kwargs.pop("icc_profile", None)
+                canvas.save(output_path, **save_kwargs)
 
         canvas.close()
     except Exception as e:

@@ -38,15 +38,45 @@ WARNING = "#F59E0B"
 DANGER = "#EF4444"
 
 
+# ==================== Responsive UI Scaling Helpers ====================
+
+def compute_ui_scale(width: int, height: int, base_w: int = 1920, base_h: int = 1080) -> float:
+    """คำนวณสเกล UI จากขนาดหน้าต่างเทียบฐาน (default 1920x1080) โดย clamp ระหว่าง 0.70 ถึง 1.50"""
+    if width <= 0 or height <= 0 or base_w <= 0 or base_h <= 0:
+        return 1.0
+    scale = min(width / float(base_w), height / float(base_h))
+    return max(0.70, min(1.50, scale))
+
+
+def scaled_px(base_px: int, scale: float, min_px: int = 11, max_px: int = 240) -> int:
+    """ปรับขนาดพิกเซลตาม scale และ clamp ให้อยู่ในช่วง [min_px, max_px]"""
+    val = int(round(base_px * scale))
+    return max(min_px, min(max_px, val))
+
+
 # ==================== Global Stylesheet ====================
 
-GLOBAL_STYLESHEET = f"""
+def build_global_stylesheet(scale: float = 1.0) -> str:
+    """สร้าง Global QSS ที่ปรับขนาดฟอนต์และ padding ตาม ui scale"""
+    fs_base = scaled_px(14, scale, min_px=12, max_px=22)
+    fs_nav = scaled_px(13, scale, min_px=11, max_px=20)
+    fs_title = scaled_px(28, scale, min_px=18, max_px=42)
+    fs_subtitle = scaled_px(16, scale, min_px=13, max_px=24)
+    fs_muted = scaled_px(12, scale, min_px=11, max_px=18)
+    fs_section = scaled_px(16, scale, min_px=13, max_px=24)
+    fs_menu = scaled_px(13, scale, min_px=11, max_px=20)
+    pad_btn_v = scaled_px(10, scale, min_px=6, max_px=16)
+    pad_btn_h = scaled_px(20, scale, min_px=12, max_px=30)
+    pad_inp_v = scaled_px(8, scale, min_px=5, max_px=14)
+    pad_inp_h = scaled_px(12, scale, min_px=8, max_px=18)
+
+    return f"""
 /* ===== Base ===== */
 QMainWindow, QWidget {{
     background-color: {BG_DARK};
     color: {TEXT_PRIMARY};
     font-family: "Google Sans", "Segoe UI", sans-serif;
-    font-size: 14px;
+    font-size: {fs_base}px;
 }}
 
 /* ===== QPushButton — ปุ่มปกติ ===== */
@@ -55,8 +85,8 @@ QPushButton {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER};
     border-radius: 8px;
-    padding: 10px 20px;
-    font-size: 14px;
+    padding: {pad_btn_v}px {pad_btn_h}px;
+    font-size: {fs_base}px;
     font-weight: 500;
 }}
 
@@ -111,7 +141,7 @@ QPushButton[cssClass="nav"] {{
     border: none;
     border-radius: 6px;
     padding: 8px 16px;
-    font-size: 13px;
+    font-size: {fs_nav}px;
     color: {TEXT_SECONDARY};
 }}
 
@@ -125,7 +155,7 @@ QPushButton[cssClass="nav-active"] {{
     border: none;
     border-radius: 6px;
     padding: 8px 16px;
-    font-size: 13px;
+    font-size: {fs_nav}px;
     color: {TEXT_PRIMARY};
     font-weight: 700;
 }}
@@ -137,23 +167,23 @@ QLabel {{
 }}
 
 QLabel[cssClass="title"] {{
-    font-size: 28px;
+    font-size: {fs_title}px;
     font-weight: 800;
     color: {TEXT_PRIMARY};
 }}
 
 QLabel[cssClass="subtitle"] {{
-    font-size: 16px;
+    font-size: {fs_subtitle}px;
     color: {TEXT_SECONDARY};
 }}
 
 QLabel[cssClass="muted"] {{
-    font-size: 12px;
+    font-size: {fs_muted}px;
     color: {TEXT_MUTED};
 }}
 
 QLabel[cssClass="section-title"] {{
-    font-size: 16px;
+    font-size: {fs_section}px;
     font-weight: 700;
     color: {TEXT_PRIMARY};
     padding-bottom: 4px;
@@ -165,8 +195,8 @@ QLineEdit {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER};
     border-radius: 6px;
-    padding: 8px 12px;
-    font-size: 14px;
+    padding: {pad_inp_v}px {pad_inp_h}px;
+    font-size: {fs_base}px;
     selection-background-color: {PRIMARY};
 }}
 
@@ -185,8 +215,8 @@ QComboBox {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER};
     border-radius: 6px;
-    padding: 8px 12px;
-    font-size: 14px;
+    padding: {pad_inp_v}px {pad_inp_h}px;
+    font-size: {fs_base}px;
 }}
 
 QComboBox:hover {{
@@ -248,7 +278,7 @@ QGroupBox {{
     border-radius: 10px;
     margin-top: 12px;
     padding: 20px 16px 16px 16px;
-    font-size: 14px;
+    font-size: {fs_base}px;
     font-weight: 700;
     color: {TEXT_PRIMARY};
 }}
@@ -267,7 +297,7 @@ QCheckBox {{
     background: transparent;
     color: {TEXT_PRIMARY};
     spacing: 8px;
-    font-size: 14px;
+    font-size: {fs_base}px;
 }}
 
 QCheckBox::indicator {{
@@ -293,8 +323,8 @@ QSpinBox {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER};
     border-radius: 6px;
-    padding: 8px 12px;
-    font-size: 14px;
+    padding: {pad_inp_v}px {pad_inp_h}px;
+    font-size: {fs_base}px;
 }}
 
 QSpinBox:focus {{
@@ -332,7 +362,7 @@ QMenu {{
     border: 1px solid {BORDER};
     border-radius: 8px;
     padding: 4px;
-    font-size: 13px;
+    font-size: {fs_menu}px;
 }}
 
 QMenu::item {{
@@ -410,6 +440,9 @@ QPushButton[cssClass="template-card-selected"] {{
     padding: 8px;
 }}
 """
+
+
+GLOBAL_STYLESHEET = build_global_stylesheet(1.0)
 
 
 def init_app_font_and_locale(app=None) -> str:

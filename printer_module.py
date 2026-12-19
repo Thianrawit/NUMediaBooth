@@ -5,7 +5,7 @@ except ImportError:
     win32print = None
 
 from PyQt6.QtCore import QSizeF, QMarginsF, QRectF
-from PyQt6.QtGui import QImage, QPainter, QPageSize, QPageLayout
+from PyQt6.QtGui import QColorSpace, QImage, QPainter, QPageSize, QPageLayout
 from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
 
 from logger_setup import save_crash_dump
@@ -73,10 +73,25 @@ def silent_print_photo(image_path: str, config_data: dict) -> bool:
     media_type_str = config_data.get("media_type", "กระดาษธรรมดา")
     _try_set_media_type(printer_name, media_type_str)
 
-    # 1. สร้าง QPrinter พร้อมตั้งค่าชื่อเครื่องปริ้นเตอร์ (ใช้โหมด HighResolution เพื่อความคมชัด)
+    # 1. โหลดรูปภาพเป็น QImage และแปลง Color Space เป็น sRGB ก่อนตั้งหน้ากระดาษ
+    image = QImage(image_path)
+    if image.isNull():
+        logger.error(f"ไม่สามารถโหลดรูปภาพได้: {image_path}")
+        return False
+
+    try:
+        srgb_cs = QColorSpace(QColorSpace.NamedColorSpace.SRgb)
+        if image.colorSpace().isValid():
+            image.convertToColorSpace(srgb_cs)
+        else:
+            image.setColorSpace(srgb_cs)
+    except Exception as e:
+        logger.debug(f"ไม่สามารถแปลง ColorSpace เป็น sRGB ได้ (ใช้สีเดิมต่อ): {e}")
+
+    # 2. สร้าง QPrinter พร้อมตั้งค่าชื่อเครื่องปริ้นเตอร์ (ใช้โหมด HighResolution เพื่อความคมชัด)
     printer = QPrinter(printer_info, QPrinter.PrinterMode.HighResolution)
     
-    # 2. ตั้งค่าขนาดกระดาษ (Paper Size)
+    # 3. ตั้งค่าขนาดกระดาษ (Paper Size)
     paper_size_str = config_data.get("paper_size", "A4")
     if "A4" in paper_size_str:
         page_size = QPageSize(QPageSize.PageSizeId.A4)
@@ -95,24 +110,21 @@ def silent_print_photo(image_path: str, config_data: dict) -> bool:
         
     printer.setPageSize(page_size)
     
-    # บังคับเป็นแนวตั้งเสมอ
-    printer.setPageOrientation(QPageLayout.Orientation.Portrait)
+    # ตั้งทิศทางกระดาษตามสัดส่วนภาพ (แนวนอน -> Landscape, แนวตั้ง -> Portrait)
+    if image.width() > image.height():
+        printer.setPageOrientation(QPageLayout.Orientation.Landscape)
+    else:
+        printer.setPageOrientation(QPageLayout.Orientation.Portrait)
     
-    # 3. ตั้งค่าจำนวนแผ่น (Copies)
+    # 4. ตั้งค่าจำนวนแผ่น (Copies)
     copies = int(config_data.get("print_copies", 1))
     printer.setCopyCount(copies)
     
-    # 4. ตั้งค่า Margin ของกระดาษเป็น 0 (ไร้ขอบ)
+    # 5. ตั้งค่า Margin ของกระดาษเป็น 0 (ไร้ขอบ)
     layout = printer.pageLayout()
     layout.setMargins(QMarginsF(0, 0, 0, 0))
     # บังคับอัปเดต Layout กลับไปที่ Printer
     printer.setPageLayout(layout)
-    
-    # 5. โหลดรูปภาพเป็น QImage
-    image = QImage(image_path)
-    if image.isNull():
-        logger.error(f"ไม่สามารถโหลดรูปภาพได้: {image_path}")
-        return False
         
     # 6. ใช้ QPainter วาด QImage ลงบนกระดาษ (Silent Print)
     painter = QPainter()

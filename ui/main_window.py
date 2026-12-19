@@ -13,7 +13,7 @@ Signal จากแต่ละ Widget จะถูก connect ไว้ที�
 import os
 import logging
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QMainWindow,
@@ -34,7 +34,12 @@ from ui.setting_widget import SettingWidget
 from ui.capture_widget import CameraCaptureWidget
 from ui.finish_widget import FinishWidget
 from ui.printer_alert_dialog import PrinterAlertDialog
-from ui.styles import GLOBAL_STYLESHEET, init_app_font_and_locale
+from ui.styles import (
+    GLOBAL_STYLESHEET,
+    build_global_stylesheet,
+    compute_ui_scale,
+    init_app_font_and_locale,
+)
 from path_manager import get_resource_path, get_documents_path
 import qrcode
 
@@ -92,13 +97,20 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("NU Media Booth — Photobooth")
-        self.setMinimumSize(1024, 700)
+        self.setMinimumSize(860, 540)
         self.resize(1200, 800)
 
         # ตั้ง font, locale บังคับเลขอารบิก และ stylesheet ทั้งแอป
         from PyQt6.QtWidgets import QApplication
         init_app_font_and_locale(QApplication.instance())
-        self.setStyleSheet(GLOBAL_STYLESHEET)
+        self._current_ui_scale = compute_ui_scale(self.width(), self.height())
+        self.setStyleSheet(build_global_stylesheet(self._current_ui_scale))
+
+        # Debounce Timer สำหรับปรับ Global QSS เมื่อหน้าต่างเปลี่ยนขนาด (>3%)
+        self._resize_debounce_timer = QTimer(self)
+        self._resize_debounce_timer.setSingleShot(True)
+        self._resize_debounce_timer.setInterval(80)
+        self._resize_debounce_timer.timeout.connect(self._apply_responsive_stylesheet)
 
         logger.info("Initializing MainWindow")
 
@@ -107,8 +119,9 @@ class MainWindow(QMainWindow):
         # โหลดการตั้งค่า
         self.config_manager = ConfigManager()
         
-        # เตรียมตัวแปรสำหรับ Caching QR Code
+        # เตรียมตัวแปรสำหรับ Caching QR Code และติดตาม session การอัปโหลด
         self.cached_qr_pixmap = None
+        self._upload_session_id = 0
         gdrive_id = self.config_manager.get("gdrive_folder_id", "")
         if gdrive_id:
             self._update_qr_cache(gdrive_id)
@@ -247,6 +260,9 @@ class MainWindow(QMainWindow):
         self.capture_widget.cancel_clicked.connect(
             lambda: self.navigate_to(PAGE_TEMPLATE_SELECT)
         )
+        self.capture_widget.back_home_clicked.connect(
+            lambda: self.navigate_to(PAGE_HOME)
+        )
         self.capture_widget.capture_finished.connect(
             self._on_capture_finished
         )
@@ -254,6 +270,9 @@ class MainWindow(QMainWindow):
         # ----- Finish -----
         self.finish_widget.back_home_clicked.connect(
             lambda: self.navigate_to(PAGE_HOME)
+        )
+        self.finish_widget.retry_upload_clicked.connect(
+            self._retry_last_gdrive_upload
         )
 
     # ------------------------------------------------------------------
@@ -291,6 +310,18 @@ class MainWindow(QMainWindow):
     
     def keyPressEvent(self, event):
         super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_resize_debounce_timer"):
+            self._resize_debounce_timer.start()
+
+    def _apply_responsive_stylesheet(self) -> None:
+        """อัปเดต Global QSS เฉพาะเมื่อ ui scale เปลี่ยนเกิน 3% เพื่อไม่ให้รีสไตล์รัวๆ"""
+        new_scale = compute_ui_scale(self.width(), self.height())
+        if abs(new_scale - self._current_ui_scale) > 0.03:
+            self._current_ui_scale = new_scale
+            self.setStyleSheet(build_global_stylesheet(new_scale))
         
     def _toggle_fullscreen(self):
         is_fullscreen = not self.isFullScreen()
@@ -322,13 +353,24 @@ class MainWindow(QMainWindow):
 
         # ตั้งค่าจำนวนรูปที่จะถ่าย
         camera_name = self.config_manager.get("camera_name", "")
+        camera_resolution = self.config_manager.get("camera_resolution", "auto_max")
+        camera_mirror_live = self.config_manager.get("camera_mirror_live", True)
         countdown_sec = self.config_manager.get("countdown_seconds", 3)
+        sound_config = {
+            "sound_enabled": self.config_manager.get("sound_enabled", True),
+            "sound_countdown_enabled": self.config_manager.get("sound_countdown_enabled", True),
+            "sound_shutter_enabled": self.config_manager.get("sound_shutter_enabled", True),
+            "sound_volume": self.config_manager.get("sound_volume", 80),
+        }
         self.capture_widget.setup_capture(
             total_photos=total_photos, 
             countdown_seconds=countdown_sec,
             camera_name=camera_name,
             template_path=self._current_template_path,
-            layout_config=self._current_layout_config
+            layout_config=self._current_layout_config,
+            camera_resolution=camera_resolution,
+            camera_mirror_live=camera_mirror_live,
+            sound_config=sound_config,
         )
         self.navigate_to(PAGE_CAPTURE)
 
@@ -405,18 +447,18 @@ class MainWindow(QMainWindow):
                         break
                     # ถ้ากด Retry ก็จะวนลูปกลับไปเช็คสถานะใหม่
                 
-        # --- 7. อัปโหลดไป Google Drive ---
+        # --- 7. อัปโหลดไป Google Drive + Progressive QR ---
         gdrive_folder_id = self.config_manager.get("gdrive_folder_id", "")
-        
+
+        self.navigate_to(PAGE_FINISH)
         if gdrive_folder_id:
             # เก็บค่าไว้เผื่อกด Retry
             self.last_upload_path = output_path
             self.last_folder_id = gdrive_folder_id
+            self.finish_widget.setup_uploading(self.cached_qr_pixmap, gdrive_folder_id)
             self._start_gdrive_upload(output_path, gdrive_folder_id)
-            
-        # ไปหน้า Finish และส่ง folder_id ให้ไปเจน QR Code
-        self.navigate_to(PAGE_FINISH)
-        self.finish_widget.setup_finish(self.cached_qr_pixmap, gdrive_folder_id)
+        else:
+            self.finish_widget.setup_finish(self.cached_qr_pixmap, gdrive_folder_id)
 
     def _on_processing_failed(self, err_msg: str) -> None:
         """ทำงานเมื่อเกิดข้อผิดพลาดในการรวมรูปใน Thread"""
@@ -429,38 +471,43 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _start_gdrive_upload(self, file_path: str, folder_id: str) -> None:
         """เริ่มกระบวนการอัปโหลดไฟล์ไป GDrive"""
+        self._upload_session_id += 1
+        session_id = self._upload_session_id
+
         self.uploader_thread = GoogleDriveUploadThread(
             file_path=file_path,
             folder_id=folder_id
         )
-        self.uploader_thread.upload_success.connect(self._on_upload_success)
-        self.uploader_thread.upload_failed.connect(self._on_upload_failed)
-        self.uploader_thread.start()
-        logger.info("กำลังอัปโหลดไฟล์ไปที่ Google Drive ในเบื้องหลัง...")
-
-    def _on_upload_success(self, file_url: str) -> None:
-        """ทำงานเมื่อ Google Drive อัปโหลดเสร็จสมบูรณ์"""
-        logger.info("อัปโหลดสำเร็จแล้วลิงก์คือ: %s", file_url)
-        # ไม่แสดง popup แจ้งเตือนแล้ว เพราะจะรบกวนหน้า Finish
-
-    def _on_upload_failed(self, error_msg: str) -> None:
-        """ทำงานเมื่อ Google Drive อัปโหลดไม่สำเร็จ"""
-        logger.error("อัปโหลดพลาด: %s", error_msg)
-        
-        reply = QMessageBox.warning(
-            self,
-            "⚠️ การอัปโหลดไม่สำเร็จ",
-            "การอัปโหลดไม่สำเร็จ โปรดตรวจสอบอินเทอร์เน็ต\nคุณต้องการลองใหม่อีกครั้งหรือไม่?",
-            QMessageBox.StandardButton.Retry | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Retry
+        self.uploader_thread.upload_completed.connect(
+            lambda file_url, file_id, sid=session_id: self._on_upload_completed(file_url, file_id, sid)
         )
-        
-        if reply == QMessageBox.StandardButton.Retry:
-            logger.info("พยายามอัปโหลดไฟล์อีกครั้ง...")
-            if hasattr(self, 'last_upload_path') and hasattr(self, 'last_folder_id'):
-                self._start_gdrive_upload(self.last_upload_path, self.last_folder_id)
-            else:
-                logger.error("ไม่พบข้อมูลไฟล์ล่าสุดสำหรับ Retry")
+        self.uploader_thread.upload_failed.connect(
+            lambda err_msg, sid=session_id: self._on_upload_failed(err_msg, sid)
+        )
+        self.uploader_thread.start()
+        logger.info("กำลังอัปโหลดไฟล์ไปที่ Google Drive ในเบื้องหลัง (session=%d)...", session_id)
+
+    def _retry_last_gdrive_upload(self) -> None:
+        """ลองอัปโหลดไฟล์ล่าสุดใหม่จากปุ่ม Retry บนหน้า Finish"""
+        if hasattr(self, "last_upload_path") and hasattr(self, "last_folder_id") and self.last_folder_id:
+            self.finish_widget.setup_uploading(self.cached_qr_pixmap, self.last_folder_id)
+            self._start_gdrive_upload(self.last_upload_path, self.last_folder_id)
+        else:
+            logger.error("ไม่พบข้อมูลไฟล์ล่าสุดสำหรับ Retry")
+
+    def _on_upload_completed(self, file_url: str, file_id: str, session_id: int) -> None:
+        """ทำงานเมื่อ Google Drive อัปโหลดเสร็จสมบูรณ์ — อัปเดต Progressive QR เป็นรูปล่าสุด"""
+        if session_id != self._upload_session_id:
+            return
+        logger.info("อัปโหลดสำเร็จแล้วลิงก์คือ: %s (id=%s)", file_url, file_id)
+        self.finish_widget.set_photo_qr(file_url, file_id)
+
+    def _on_upload_failed(self, error_msg: str, session_id: int | None = None) -> None:
+        """ทำงานเมื่อ Google Drive อัปโหลดไม่สำเร็จ — สลับไป QR โฟลเดอร์รวม + ปุ่ม Retry"""
+        if session_id is not None and session_id != self._upload_session_id:
+            return
+        logger.error("อัปโหลดพลาด: %s", error_msg)
+        self.finish_widget.set_upload_failed(error_msg)
 
     # ------------------------------------------------------------------
     # Settings

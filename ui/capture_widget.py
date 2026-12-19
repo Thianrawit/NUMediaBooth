@@ -11,8 +11,8 @@ import os
 import time
 import logging
 
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QRectF, QSizeF
-from PyQt6.QtGui import QPixmap, QFont, QColor, QPen, QBrush, QPainter
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QRectF, QSizeF, QVariantAnimation
+from PyQt6.QtGui import QPixmap, QFont, QColor, QPen, QBrush, QPainter, QTransform
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QMessageBox,
     QStackedWidget,
+    QFrame,
     QGraphicsView,
     QGraphicsScene,
     QGraphicsPixmapItem,
@@ -31,8 +32,31 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtMultimedia import QMediaDevices, QCamera, QMediaCaptureSession, QImageCapture, QVideoFrame
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 from path_manager import get_dynamic_path
+from sound_manager import SoundManager
+from camera_utils import (
+    format_to_label,
+    get_format_resolution,
+    get_pixel_format_name,
+    resolve_camera_format,
+)
+from ui.styles import compute_ui_scale, scaled_px
 
 logger = logging.getLogger(__name__)
+
+
+def compute_countdown_font_px(slot_w: float, slot_h: float) -> int:
+    """คำนวณขนาดฟอนต์ (px) ของตัวเลขนับถอยหลังให้สัมพันธ์กับขนาด Slot ในพิกัด Scene"""
+    return max(32, int(min(slot_w, slot_h) * 0.42))
+
+
+def compute_placeholder_font_px(slot_w: float, slot_h: float) -> int:
+    """คำนวณขนาดฟอนต์ (px) ของข้อความ Placeholder ในพิกัด Scene"""
+    return max(18, int(min(slot_w, slot_h) * 0.16))
+
+
+def compute_processing_font_px(scene_w: float, scene_h: float) -> int:
+    """คำนวณขนาดฟอนต์ (px) ของข้อความ 'กำลังรวมภาพ...' ให้พอดีกับ Scene"""
+    return max(24, int(min(scene_w, scene_h) * 0.045))
 
 
 class CameraCaptureWidget(QWidget):
@@ -45,6 +69,10 @@ class CameraCaptureWidget(QWidget):
 
     capture_finished = pyqtSignal(list)
     cancel_clicked = pyqtSignal()
+    back_home_clicked = pyqtSignal()
+
+    _WATCHDOG_GRACE_SECONDS = 4.0
+    _WATCHDOG_STALE_SECONDS = 3.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +85,8 @@ class CameraCaptureWidget(QWidget):
         self.current_countdown = 0
         self.taken_photos: list[str] = []
         self.camera_name = ""
+        self.camera_resolution = "auto_max"
+        self.camera_mirror_live = True
         self._temp_last_photo = None
         
         # Linked Slots state
@@ -73,12 +103,44 @@ class CameraCaptureWidget(QWidget):
         self.capture_session = None
         self.image_capture = None
         self._waiting_for_first_frame = False
+        self._active_camera_id: bytes | None = None
+
+        # Media device monitor (ตรวจจับกล้องหลุด/เสียบใหม่)
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.videoInputsChanged.connect(self._on_video_inputs_changed)
+
+        # Frame Watchdog Timer (ตรวจจับกล้องหยุดส่งภาพ)
+        self._camera_started_at: float = 0.0
+        self._last_frame_time: float = 0.0
+        self._watchdog_active: bool = False
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(1000)
+        self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
 
         # Timer สำหรับนับถอยหลัง
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_timer_tick)
 
+        # Sound Manager (เสียงนับถอยหลัง 3 วิสุดท้าย & เสียงชัตเตอร์)
+        self.sound_manager = SoundManager(self)
+
+        # Flash Animation (ขาววูบ 220ms ตอนลั่นชัตเตอร์)
+        self._flash_anim = QVariantAnimation(self)
+        self._flash_anim.setDuration(220)
+        self._flash_anim.setStartValue(0.85)
+        self._flash_anim.setEndValue(0.0)
+        self._flash_anim.valueChanged.connect(self._on_flash_opacity_changed)
+        self._flash_anim.finished.connect(self._on_flash_finished)
+
+        # Debounce Timer สำหรับปรับขนาดปุ่ม/ฟอนต์แบบ Responsive (80ms)
+        self._last_ui_scale: float | None = None
+        self._ui_resize_timer = QTimer(self)
+        self._ui_resize_timer.setSingleShot(True)
+        self._ui_resize_timer.setInterval(80)
+        self._ui_resize_timer.timeout.connect(self._apply_responsive_controls)
+
         self._init_ui()
+        self._apply_responsive_controls(force=True)
 
     def _init_ui(self) -> None:
         root_layout = QVBoxLayout(self)
@@ -99,9 +161,9 @@ class CameraCaptureWidget(QWidget):
         top_bar.addWidget(self.lbl_status)
 
         top_bar.addStretch()
-        spacer = QWidget()
-        spacer.setFixedWidth(self.btn_cancel.sizeHint().width())
-        top_bar.addWidget(spacer)
+        self._top_spacer = QWidget()
+        self._top_spacer.setFixedWidth(self.btn_cancel.sizeHint().width())
+        top_bar.addWidget(self._top_spacer)
 
         root_layout.addLayout(top_bar)
 
@@ -112,8 +174,8 @@ class CameraCaptureWidget(QWidget):
         root_layout.addWidget(self.content_stack, stretch=1)
 
         # === Page 0: Live Video ===
-        page_live = QWidget()
-        layout_live = QVBoxLayout(page_live)
+        self.page_live = QWidget()
+        layout_live = QVBoxLayout(self.page_live)
         layout_live.setContentsMargins(0, 0, 0, 0)
         
         # QGraphicsView for rendering template + camera
@@ -139,22 +201,36 @@ class CameraCaptureWidget(QWidget):
         self.template_item.setZValue(1)
         
         # Countdown Text Item (Z-value 3, on top of everything)
+        # ใช้ setPixelSize() แทน setPointSize() เพื่อป้องกันขนาดฟอนต์เพี้ยนตาม Windows DPI Scaling
         self.countdown_item = QGraphicsTextItem("")
         font_countdown = QFont()
-        font_countdown.setPointSize(120)
+        font_countdown.setPixelSize(120)
         font_countdown.setBold(True)
         self.countdown_item.setFont(font_countdown)
         self.countdown_item.setDefaultTextColor(QColor(255, 107, 43))
         self.countdown_item.setZValue(3)
         self.graphics_scene.addItem(self.countdown_item)
         self.countdown_item.hide()
+
+        # Flash Effect Overlay Item (Z-value 10, คลุมทั้ง Scene)
+        self.flash_item = QGraphicsRectItem()
+        self.flash_item.setBrush(QBrush(QColor(255, 255, 255)))
+        self.flash_item.setPen(QPen(Qt.PenStyle.NoPen))
+        self.flash_item.setZValue(10)
+        self.flash_item.setOpacity(0.0)
+        self.graphics_scene.addItem(self.flash_item)
+        self.flash_item.hide()
         
         # Dictionary เก็บ placeholder และรูปที่ถ่ายแล้ว
         self.placeholder_items = {}
         self.taken_photo_items = {}
         
         layout_live.addWidget(self.graphics_view)
-        self.content_stack.addWidget(page_live)
+
+        # Camera Alert Overlay ทับบน page_live เมื่อกล้องหลุด / หยุดส่งภาพ / เกิด error
+        self._init_camera_alert_overlay()
+
+        self.content_stack.addWidget(self.page_live)
 
         # === Page 1: Image Preview ===
         page_preview = QWidget()
@@ -176,25 +252,16 @@ class CameraCaptureWidget(QWidget):
         self.btn_start_capture = QPushButton("เริ่มถ่ายรูป")
         self.btn_start_capture.setProperty("cssClass", "primary")
         self.btn_start_capture.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_start_capture.setFixedSize(250, 60)
-        font_btn = QFont()
-        font_btn.setPointSize(20)
-        font_btn.setBold(True)
-        self.btn_start_capture.setFont(font_btn)
         self.btn_start_capture.clicked.connect(self.start_countdown)
         
         self.btn_retake = QPushButton("ถ่ายใหม่ (Retake)")
         self.btn_retake.setProperty("cssClass", "danger")
         self.btn_retake.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_retake.setFixedSize(200, 60)
-        self.btn_retake.setFont(font_btn)
         self.btn_retake.clicked.connect(self._on_retake)
 
         self.btn_next = QPushButton("ถัดไป (Next)")
         self.btn_next.setProperty("cssClass", "primary")
         self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_next.setFixedSize(200, 60)
-        self.btn_next.setFont(font_btn)
         self.btn_next.clicked.connect(self._on_next)
 
         bottom_layout.addStretch()
@@ -215,7 +282,10 @@ class CameraCaptureWidget(QWidget):
         countdown_seconds: int = 3, 
         camera_name: str = "",
         template_path: str = "",
-        layout_config: dict = None
+        layout_config: dict = None,
+        camera_resolution: str = "auto_max",
+        camera_mirror_live: bool = True,
+        sound_config: dict | None = None,
     ) -> None:
         """เตรียมความพร้อมก่อนเริ่มถ่าย
         
@@ -225,12 +295,26 @@ class CameraCaptureWidget(QWidget):
             camera_name: ชื่อกล้องที่เลือกจากหน้าตั้งค่า (ถ้าว่างจะใช้ตัวแรกที่เจอ)
             template_path: พาธไฟล์รูป Template
             layout_config: Dict การจัดเรียง (slots)
+            camera_resolution: key ความละเอียดกล้อง หรือ 'auto_max'
+            camera_mirror_live: เปิดกลับภาพซ้าย-ขวาเฉพาะ Live View หรือไม่
+            sound_config: Dict ตั้งค่าเสียง (Phase 4)
         """
         self.total_photos = total_photos
         self.countdown_seconds = countdown_seconds
         self.camera_name = camera_name
+        self.camera_resolution = camera_resolution or "auto_max"
+        self.camera_mirror_live = bool(camera_mirror_live)
         self.template_path = template_path
         self.layout_config = layout_config or {}
+
+        # ตั้งค่าเสียงจาก sound_config (รองรับ fallback ค่าเริ่มต้น)
+        sc = sound_config or {}
+        self.sound_manager.configure(
+            enabled=sc.get("sound_enabled", True),
+            countdown_enabled=sc.get("sound_countdown_enabled", True),
+            shutter_enabled=sc.get("sound_shutter_enabled", True),
+            volume_0_100=sc.get("sound_volume", 80),
+        )
         
         # สร้าง mapping photo_index → slot_indices
         self._build_photo_index_map()
@@ -288,13 +372,48 @@ class CameraCaptureWidget(QWidget):
             selected_cam = cameras[0]
             
         if selected_cam:
-            logger.info("กำลังเชื่อมต่อ Webcam: %s", selected_cam.description())
+            self._active_camera_id = bytes(selected_cam.id())
+            formats = selected_cam.videoFormats()
+            selected_fmt = resolve_camera_format(formats, self.camera_resolution)
+
             self.camera = QCamera(selected_cam)
+            self.camera.errorOccurred.connect(self._on_camera_error)
+            if selected_fmt is not None:
+                try:
+                    self.camera.setCameraFormat(selected_fmt)
+                except Exception as e:
+                    logger.warning("ไม่สามารถตั้งค่า CameraFormat ได้: %s", e)
+
             self.capture_session = QMediaCaptureSession()
             self.capture_session.setCamera(self.camera)
             self.capture_session.setVideoOutput(self.video_item)
-            
+
             self.image_capture = QImageCapture()
+            self.image_capture.setQuality(QImageCapture.Quality.VeryHighQuality)
+            if selected_fmt is not None:
+                try:
+                    self.image_capture.setResolution(selected_fmt.resolution())
+                except Exception as e:
+                    logger.warning("ไม่สามารถตั้งค่า QImageCapture.setResolution ได้: %s", e)
+
+            if selected_fmt is not None:
+                fw, fh = get_format_resolution(selected_fmt)
+                logger.info(
+                    "เชื่อมต่อกล้อง '%s' | Resolution: %dx%d | FPS: %.2f-%.2f | PixelFormat: %s (config=%s)",
+                    selected_cam.description(),
+                    fw,
+                    fh,
+                    selected_fmt.minFrameRate(),
+                    selected_fmt.maxFrameRate(),
+                    get_pixel_format_name(selected_fmt),
+                    self.camera_resolution,
+                )
+            else:
+                logger.info(
+                    "เชื่อมต่อกล้อง '%s' (ไม่มี videoFormats จากไดรเวอร์, ใช้ค่าเริ่มต้น)",
+                    selected_cam.description(),
+                )
+
             self.capture_session.setImageCapture(self.image_capture)
             
             self.image_capture.imageSaved.connect(self._on_image_saved)
@@ -310,8 +429,12 @@ class CameraCaptureWidget(QWidget):
                 sink.videoFrameChanged.connect(self._on_video_frame_changed)
             
         else:
+            self.camera = None
+            self.capture_session = None
+            self.image_capture = None
+            self._active_camera_id = None
             logger.error("ไม่พบกล้อง Webcam ใดๆ")
-            QMessageBox.warning(self, "ข้อผิดพลาด", "ไม่พบกล้อง Webcam กรุณาตรวจสอบการเชื่อมต่อ USB")
+            self._show_camera_alert("ไม่พบกล้องที่เชื่อมต่ออยู่ กรุณาตรวจสอบสาย USB / Capture Card")
 
     def _setup_graphics_scene(self) -> None:
         """ตั้งค่า Scene โหลด Template วาด Placeholder และกำหนดกล้องให้ตรง Slot"""
@@ -353,11 +476,11 @@ class CameraCaptureWidget(QWidget):
             placeholder.setPen(QPen(Qt.PenStyle.NoPen))
             placeholder.setZValue(2)
             
-            # แสดง photo_index แทนตัวเลข slot
+            # แสดง photo_index แทนตัวเลข slot (ใช้ setPixelSize สัมพันธ์กับขนาด Slot)
             display_text = f"📸 {pi}"
             text_item = QGraphicsTextItem(display_text, placeholder)
             font = QFont()
-            font.setPointSize(60)
+            font.setPixelSize(compute_placeholder_font_px(w, h))
             font.setBold(True)
             text_item.setFont(font)
             text_item.setDefaultTextColor(QColor(255, 255, 255))
@@ -417,19 +540,241 @@ class CameraCaptureWidget(QWidget):
         # อัปเดต Video Item ให้มีขนาดเท่ากัน (มันจะถูกคลิปใน Container)
         self.video_item.setSize(QSizeF(w, h))
         self.video_item.setPos(0, 0)
+        # Live View Mirror: กลับภาพซ้าย-ขวาเฉพาะ Live Preview (ไม่กระทบภาพที่ถ่ายจริง)
+        if self.camera_mirror_live:
+            self.video_item.setTransform(QTransform().translate(w, 0).scale(-1, 1))
+        else:
+            self.video_item.setTransform(QTransform())
         
-        # ย้าย Countdown ไปตรงกลางของ Slot นี้
-        br = self.countdown_item.boundingRect()
-        cx = x + w/2 - br.width()/2
-        cy = y + h/2 - br.height()/2
-        self.countdown_item.setPos(cx, cy)
+        # อัปเดตขนาดฟอนต์และตำแหน่ง Countdown ให้อยู่กลาง Slot ปัจจุบัน
+        self._set_countdown_font_px(compute_countdown_font_px(w, h))
+        self._center_countdown_in_current_slot()
 
+    def _get_current_slot(self) -> dict | None:
+        """คืน dict ของ Slot แรกในกลุ่ม photo_index ปัจจุบัน"""
+        slots = self.layout_config.get("slots", [])
+        if self._current_shot_idx < len(self._unique_photo_indices):
+            current_pi = self._unique_photo_indices[self._current_shot_idx]
+            current_slot_indices = self._photo_index_to_slots.get(current_pi, [])
+            if current_slot_indices:
+                first_slot_idx = current_slot_indices[0]
+                if first_slot_idx < len(slots):
+                    return slots[first_slot_idx]
+        return None
+
+    def _set_countdown_font_px(self, pixel_size: int) -> None:
+        """ตั้งขนาดฟอนต์ของ countdown_item เป็นพิกเซล (DPI-safe)"""
+        font = self.countdown_item.font()
+        font.setPixelSize(max(12, int(pixel_size)))
+        font.setBold(True)
+        self.countdown_item.setFont(font)
+
+    def _center_countdown_in_current_slot(self) -> None:
+        """จัดกึ่งกลาง countdown_item ภายใน Slot ปัจจุบันตามขนาด boundingRect ล่าสุด"""
+        slot = self._get_current_slot()
+        if not slot:
+            return
+        w = slot.get("width", 400)
+        h = slot.get("height", 300)
+        x = slot.get("x", 0)
+        y = slot.get("y", 0)
+        br = self.countdown_item.boundingRect()
+        self.countdown_item.setPos(x + w / 2 - br.width() / 2, y + h / 2 - br.height() / 2)
+
+    def _apply_responsive_controls(self, force: bool = False) -> None:
+        """ปรับขนาดปุ่มและฟอนต์นอก QGraphicsScene ตามขนาดหน้าต่าง (debounce 80ms)"""
+        w = self.width() or 1200
+        h = self.height() or 800
+        scale = compute_ui_scale(w, h)
+        if not force and self._last_ui_scale is not None and abs(scale - self._last_ui_scale) <= 0.03:
+            return
+        self._last_ui_scale = scale
+
+        btn_h = scaled_px(56, scale, min_px=42, max_px=76)
+        btn_start_w = scaled_px(240, scale, min_px=170, max_px=340)
+        btn_act_w = scaled_px(210, scale, min_px=150, max_px=300)
+        btn_font_px = scaled_px(20, scale, min_px=14, max_px=28)
+        nav_font_px = scaled_px(14, scale, min_px=12, max_px=20)
+        status_font_px = scaled_px(26, scale, min_px=16, max_px=38)
+
+        self.btn_start_capture.setMinimumSize(btn_start_w, btn_h)
+        self.btn_retake.setMinimumSize(btn_act_w, btn_h)
+        self.btn_next.setMinimumSize(btn_act_w, btn_h)
+
+        action_btn_qss = f"font-size: {btn_font_px}px; font-weight: 700; padding: 8px 18px;"
+        self.btn_start_capture.setStyleSheet(action_btn_qss)
+        self.btn_retake.setStyleSheet(action_btn_qss)
+        self.btn_next.setStyleSheet(action_btn_qss)
+
+        self.btn_cancel.setStyleSheet(f"font-size: {nav_font_px}px;")
+        self.lbl_status.setStyleSheet(f"font-size: {status_font_px}px; font-weight: 800;")
+        if hasattr(self, "_top_spacer"):
+            self._top_spacer.setFixedWidth(self.btn_cancel.sizeHint().width())
+
+
+    def _init_camera_alert_overlay(self) -> None:
+        """สร้าง Overlay แจ้งเตือนกล้องขัดข้องทับบน page_live"""
+        self.camera_alert_overlay = QFrame(self.page_live)
+        self.camera_alert_overlay.setObjectName("CameraAlertOverlay")
+        self.camera_alert_overlay.setStyleSheet("""
+            QFrame#CameraAlertOverlay {
+                background-color: rgba(18, 18, 22, 232);
+                border: 4px solid #EF4444;
+                border-radius: 14px;
+            }
+            QLabel#CameraAlertTitle {
+                color: #FF6B6B;
+                font-size: 32px;
+                font-weight: 800;
+                background: transparent;
+            }
+            QLabel#CameraAlertReason {
+                color: #FFFFFF;
+                font-size: 20px;
+                font-weight: 500;
+                background: transparent;
+            }
+        """)
+        overlay_layout = QVBoxLayout(self.camera_alert_overlay)
+        overlay_layout.setContentsMargins(40, 40, 40, 40)
+        overlay_layout.setSpacing(20)
+        overlay_layout.addStretch()
+
+        lbl_title = QLabel("⚠️ กล้องขัดข้อง / ไม่พบสัญญาณภาพ")
+        lbl_title.setObjectName("CameraAlertTitle")
+        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title.setWordWrap(True)
+        overlay_layout.addWidget(lbl_title)
+
+        self.lbl_camera_alert_reason = QLabel("")
+        self.lbl_camera_alert_reason.setObjectName("CameraAlertReason")
+        self.lbl_camera_alert_reason.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_camera_alert_reason.setWordWrap(True)
+        overlay_layout.addWidget(self.lbl_camera_alert_reason)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(20)
+        btn_row.addStretch()
+
+        self.btn_camera_reconnect = QPushButton("🔄 เชื่อมต่อกล้องใหม่ (Reconnect)")
+        self.btn_camera_reconnect.setProperty("cssClass", "primary")
+        self.btn_camera_reconnect.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_camera_reconnect.setMinimumSize(260, 56)
+        self.btn_camera_reconnect.setStyleSheet("font-size: 18px; font-weight: 700; padding: 10px 22px;")
+        self.btn_camera_reconnect.clicked.connect(self._on_reconnect_camera)
+        btn_row.addWidget(self.btn_camera_reconnect)
+
+        self.btn_camera_back_home = QPushButton("✖ กลับหน้าหลัก")
+        self.btn_camera_back_home.setProperty("cssClass", "danger")
+        self.btn_camera_back_home.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_camera_back_home.setMinimumSize(190, 56)
+        self.btn_camera_back_home.setStyleSheet("font-size: 18px; font-weight: 700; padding: 10px 22px;")
+        self.btn_camera_back_home.clicked.connect(self._on_camera_alert_home)
+        btn_row.addWidget(self.btn_camera_back_home)
+
+        btn_row.addStretch()
+        overlay_layout.addLayout(btn_row)
+        overlay_layout.addStretch()
+
+        self.camera_alert_overlay.hide()
+
+    def _sync_camera_alert_geometry(self) -> None:
+        if hasattr(self, "camera_alert_overlay") and hasattr(self, "page_live"):
+            self.camera_alert_overlay.setGeometry(self.page_live.rect())
+
+    def _start_watchdog(self) -> None:
+        """เริ่มจับตาดูเฟรมจากกล้อง"""
+        self._camera_started_at = time.monotonic()
+        self._last_frame_time = 0.0
+        self._watchdog_active = True
+        self._watchdog_timer.start()
+
+    def _stop_watchdog(self) -> None:
+        """หยุด Watchdog ทันที"""
+        self._watchdog_active = False
+        if self._watchdog_timer.isActive():
+            self._watchdog_timer.stop()
+
+    def _show_camera_alert(self, reason: str) -> None:
+        """หยุด countdown และแสดง Overlay แจ้งเตือนปัญหากล้อง"""
+        logger.error("Camera Alert: %s", reason)
+        self.timer.stop()
+        self._stop_watchdog()
+        self.countdown_item.hide()
+        self.btn_cancel.setEnabled(True)
+        self.lbl_camera_alert_reason.setText(reason)
+        self._sync_camera_alert_geometry()
+        self.camera_alert_overlay.show()
+        self.camera_alert_overlay.raise_()
+
+    def _hide_camera_alert(self) -> None:
+        if hasattr(self, "camera_alert_overlay"):
+            self.camera_alert_overlay.hide()
+
+    def _on_camera_error(self, error, error_string: str) -> None:
+        """รับสัญญาณ error จาก QCamera"""
+        if error == QCamera.Error.NoError:
+            return
+        if not self.isVisible() or not self._watchdog_active:
+            logger.warning("QCamera error (background/inactive): %s", error_string)
+            return
+        msg = error_string or "ไม่สามารถเชื่อมต่อกับกล้องได้"
+        self._show_camera_alert(f"กล้องเกิดข้อผิดพลาด: {msg}\n(อาจมีโปรแกรมอื่นใช้งานกล้องอยู่ หรือสายเชื่อมต่อหลุด)")
+
+    def _on_video_inputs_changed(self) -> None:
+        """ตรวจจับเมื่อรายการกล้องในระบบเปลี่ยน (เช่น สาย USB หลุดขณะกำลังถ่าย)"""
+        if not self.isVisible() or not self._watchdog_active or self._active_camera_id is None:
+            return
+        current_ids = {bytes(cam.id()) for cam in QMediaDevices.videoInputs()}
+        if self._active_camera_id not in current_ids:
+            self._show_camera_alert("ไม่พบกล้อง / สาย USB หลุดออกจากเครื่อง")
+
+    def _on_watchdog_tick(self) -> None:
+        """ตรวจสอบทุก 1 วินาทีว่ากล้องยังส่งเฟรมสดอยู่หรือไม่"""
+        if not self._watchdog_active or not self.isVisible() or self.content_stack.currentIndex() != 0:
+            return
+        now = time.monotonic()
+        if self._last_frame_time > 0.0:
+            if (now - self._last_frame_time) > self._WATCHDOG_STALE_SECONDS:
+                self._show_camera_alert(
+                    "กล้องหยุดส่งภาพ (อาจมีโปรแกรมอื่นใช้งานกล้องอยู่ หรือสายเชื่อมต่อหลุด)"
+                )
+        else:
+            # ให้ grace period 4 วินาทีตอนเปิดกล้องใหม่ (เผื่อ EOS Webcam Utility)
+            # หากหลังจากนั้นไม่ได้รับ videoFrameChanged เกิน 3 วินาทีให้แจ้งเตือน
+            if (now - self._camera_started_at) > (self._WATCHDOG_GRACE_SECONDS + self._WATCHDOG_STALE_SECONDS):
+                self._show_camera_alert(
+                    "กล้องหยุดส่งภาพหรือไม่ตอบสนอง (อาจมีโปรแกรมอื่นใช้งานกล้องอยู่ หรือกล้องปิดพักหน้าจอ)"
+                )
+
+    def _on_reconnect_camera(self) -> None:
+        """พยายามเชื่อมต่อกล้องใหม่และกลับสู่สถานะพร้อมถ่าย"""
+        self._hide_camera_alert()
+        self._waiting_for_first_frame = True
+        if hasattr(self, "video_item") and self.video_item:
+            sink = self.video_item.videoSink()
+            if sink:
+                sink.setVideoFrame(QVideoFrame())
+        self._setup_camera()
+        if self.camera is not None:
+            self._show_ready_state()
+
+    def _on_camera_alert_home(self) -> None:
+        """ปิดกล้องและกลับหน้าหลักจากหน้าต่างแจ้งเตือนกล้อง"""
+        self.timer.stop()
+        self._stop_watchdog()
+        self._hide_camera_alert()
+        if self.camera:
+            self.camera.stop()
+        self.back_home_clicked.emit()
 
     def _on_video_frame_changed(self, frame: QVideoFrame) -> None:
-        """ตรวจจับเฟรมสดแรกจากกล้อง เมื่อได้เฟรมสดแล้วจึงแสดง video_container เพื่อไม่ให้เห็นภาพเก่าค้าง"""
-        if self._waiting_for_first_frame and frame.isValid():
-            self._waiting_for_first_frame = False
-            self.video_container.show()
+        """ตรวจจับเฟรมสดจากกล้อง อัปเดตเวลา Watchdog และเปิด video_container เมื่อได้เฟรมแรก"""
+        if frame.isValid():
+            self._last_frame_time = time.monotonic()
+            if self._waiting_for_first_frame:
+                self._waiting_for_first_frame = False
+                self.video_container.show()
 
     def _ensure_video_container_shown(self) -> None:
         """Timeout สำรอง เผื่อสัญญาณ videoFrameChanged ไม่ถูกเรียก"""
@@ -443,11 +788,18 @@ class CameraCaptureWidget(QWidget):
 
     def _show_ready_state(self) -> None:
         """แสดงหน้าจอเตรียมพร้อม + โชว์วิดีโอสด"""
-        if self.camera and not self.camera.isActive():
-            self.camera.start()
-            
         self.timer.stop()
         self.content_stack.setCurrentIndex(0)
+
+        if self.camera is None:
+            self._stop_watchdog()
+            self._show_camera_alert("ไม่พบกล้องที่เชื่อมต่ออยู่ กรุณาตรวจสอบสาย USB / Capture Card")
+            return
+
+        self._hide_camera_alert()
+        if not self.camera.isActive():
+            self.camera.start()
+        self._start_watchdog()
         
         # แสดงจำนวนช็อตจริงและจำนวนช่องทั้งหมด
         total_slots = len(self.layout_config.get("slots", []))
@@ -475,51 +827,76 @@ class CameraCaptureWidget(QWidget):
         self.btn_start_capture.setVisible(False)
         self.btn_cancel.setEnabled(False)
         self.current_countdown = self.countdown_seconds
+
+        slot = self._get_current_slot()
+        if slot:
+            self._set_countdown_font_px(
+                compute_countdown_font_px(slot.get("width", 400), slot.get("height", 300))
+            )
         self.countdown_item.setPlainText(str(self.current_countdown))
-        
-        # จัดตำแหน่งกึ่งกลางใหม่ตามขนาด Text ที่เปลี่ยนไป
-        # ใช้ slot แรกของกลุ่ม photo_index ปัจจุบัน
-        slots = self.layout_config.get("slots", [])
-        if self._current_shot_idx < len(self._unique_photo_indices):
-            current_pi = self._unique_photo_indices[self._current_shot_idx]
-            current_slot_indices = self._photo_index_to_slots.get(current_pi, [])
-            if current_slot_indices:
-                first_slot_idx = current_slot_indices[0]
-                if first_slot_idx < len(slots):
-                    slot = slots[first_slot_idx]
-                    w = slot.get("width", 400)
-                    h = slot.get("height", 300)
-                    x = slot.get("x", 0)
-                    y = slot.get("y", 0)
-                    br = self.countdown_item.boundingRect()
-                    self.countdown_item.setPos(x + w/2 - br.width()/2, y + h/2 - br.height()/2)
-            
+        self._center_countdown_in_current_slot()
         self.countdown_item.show()
-        
+
+        # เล่นเสียงนับถอยหลังเฉพาะ 3 วินาทีสุดท้าย (3, 2, 1)
+        if self.current_countdown in (3, 2, 1):
+            self.sound_manager.play_countdown_beep()
+
         self.timer.start(1000)
 
     def _on_timer_tick(self) -> None:
         """อัปเดตตัวเลขนับถอยหลังทุกๆ 1 วินาที"""
         self.current_countdown -= 1
-        
+
         if self.current_countdown > 0:
             self.countdown_item.setPlainText(str(self.current_countdown))
+            self._center_countdown_in_current_slot()
+            if self.current_countdown in (3, 2, 1):
+                self.sound_manager.play_countdown_beep()
         else:
             self.timer.stop()
             self.countdown_item.setPlainText("📸")
+            self._center_countdown_in_current_slot()
             # หน่วงเวลาเล็กน้อยให้คนโพสค้างไว้ แล้วค่อยจับภาพ
             QTimer.singleShot(200, self._trigger_camera)
 
+    def _trigger_flash(self) -> None:
+        """แสดง Flash Effect สีขาววูบทั่ว Scene แล้ว fade ออกภายใน ~220ms"""
+        if not hasattr(self, "flash_item"):
+            return
+        rect = self.graphics_scene.sceneRect()
+        if rect.isEmpty():
+            rect = QRectF(0, 0, 1200, 1800)
+        self.flash_item.setRect(rect)
+        self.flash_item.setOpacity(0.85)
+        self.flash_item.show()
+        self._flash_anim.stop()
+        self._flash_anim.start()
+
+    def _on_flash_opacity_changed(self, value) -> None:
+        if hasattr(self, "flash_item"):
+            try:
+                self.flash_item.setOpacity(float(value))
+            except Exception:
+                pass
+
+    def _on_flash_finished(self) -> None:
+        if hasattr(self, "flash_item"):
+            self.flash_item.setOpacity(0.0)
+            self.flash_item.hide()
+
     def _trigger_camera(self) -> None:
         """สั่ง Webcam จับภาพ (Capture)"""
+        self._stop_watchdog()
         if not self.image_capture:
-            QMessageBox.critical(self, "ข้อผิดพลาด", "ไม่สามารถเข้าถึงระบบจับภาพได้")
+            self._show_camera_alert("ไม่สามารถเข้าถึงระบบจับภาพของกล้องได้")
             return
             
-        filename = f"capture_{int(time.time())}.jpg"
+        filename = f"capture_{int(time.time() * 1000)}.jpg"
         filepath = os.path.join(self.temp_dir, filename)
         
         self.countdown_item.hide()
+        self.sound_manager.play_shutter()
+        self._trigger_flash()
         # สั่งจับภาพและเซฟลงไฟล์
         # เมื่อเซฟเสร็จ จะไป trigger สัญญาณ imageSaved -> เรียก _on_image_saved()
         self.image_capture.captureToFile(filepath)
@@ -527,6 +904,7 @@ class CameraCaptureWidget(QWidget):
     def _on_image_saved(self, request_id: int, fileName: str) -> None:
         """ทำงานเมื่อกล้องบันทึกรูปเสร็จสมบูรณ์ — วางรูปลงทุก linked slot"""
         logger.info("Webcam ถ่ายภาพสำเร็จ: %s", fileName)
+        self._stop_watchdog()
         self._temp_last_photo = fileName
         
         # ซ่อนเฉพาะ video_container เพื่อแสดงรูปพรีวิวที่เพิ่งถ่าย
@@ -609,15 +987,17 @@ class CameraCaptureWidget(QWidget):
             self._show_ready_state()
         else:
             # ถ่ายครบโควต้าเทมเพลตแล้ว
+            self._stop_watchdog()
             if self.camera:
                 self.camera.stop()
             self.lbl_status.setText("✅ ถ่ายภาพเสร็จสิ้น!")
             self.content_stack.setCurrentIndex(0)
             
-            # ปรับตำแหน่งของ Countdown ให้อยู่กลางจอรวม (ฉากหลังคือ Scene)
+            # ปรับขนาดฟอนต์และตำแหน่งของข้อความรวมภาพให้อยู่กลางจอรวม (ฉากหลังคือ Scene)
+            sr = self.graphics_scene.sceneRect()
+            self._set_countdown_font_px(compute_processing_font_px(sr.width(), sr.height()))
             self.countdown_item.setPlainText("กำลังรวมภาพ...\nโปรดรอสักครู่")
             br = self.countdown_item.boundingRect()
-            sr = self.graphics_scene.sceneRect()
             self.countdown_item.setPos(sr.width()/2 - br.width()/2, sr.height()/2 - br.height()/2)
             self.countdown_item.show()
             
@@ -629,13 +1009,18 @@ class CameraCaptureWidget(QWidget):
 
     def _on_cancel(self) -> None:
         """เมื่อกดยกเลิกกลางคัน ให้ปิดกล้องก่อนแล้วค่อยแจ้ง Signal"""
+        self.timer.stop()
+        self._stop_watchdog()
+        self._hide_camera_alert()
         if self.camera:
             self.camera.stop()
         self.cancel_clicked.emit()
 
     def hideEvent(self, event) -> None:
-        """เมื่อหน้าต่างนี้ถูกซ่อน ให้ปิดกล้องด้วย"""
+        """เมื่อหน้าต่างนี้ถูกซ่อน ให้ปิดกล้องและหยุด Watchdog ด้วย"""
         super().hideEvent(event)
+        self.timer.stop()
+        self._stop_watchdog()
         if self.camera:
             self.camera.stop()
 
@@ -647,9 +1032,14 @@ class CameraCaptureWidget(QWidget):
         # ทำการปรับขนาดให้พอดีจอทันทีที่เปิด
         if hasattr(self, 'graphics_view') and hasattr(self, 'graphics_scene'):
             self.graphics_view.fitInView(self.graphics_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._sync_camera_alert_geometry()
+        self._apply_responsive_controls()
 
     def resizeEvent(self, event) -> None:
         """เมื่อหน้าต่างถูก Resize ให้ปรับขนาดของ Canvas ให้พอดีกับกรอบเสมอ"""
         super().resizeEvent(event)
         if hasattr(self, 'graphics_view') and hasattr(self, 'graphics_scene'):
             self.graphics_view.fitInView(self.graphics_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._sync_camera_alert_geometry()
+        if hasattr(self, "_ui_resize_timer"):
+            self._ui_resize_timer.start()

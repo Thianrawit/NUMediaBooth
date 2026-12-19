@@ -11,7 +11,7 @@ import time
 
 from PyQt6.QtWidgets import QApplication, QSplashScreen
 from PyQt6.QtCore import Qt, QTimer, QLocale
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
 
 from ui import MainWindow
 from ui.styles import init_app_font_and_locale
@@ -38,6 +38,9 @@ def main() -> None:
     os.makedirs(templates_dir, exist_ok=True)
 
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     
     # ตั้งค่า Font (Google Sans) และยืนยันเลขอารบิก

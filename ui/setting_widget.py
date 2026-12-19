@@ -10,7 +10,7 @@ SettingWidget — หน้าตั้งค่าหลัก
 import os
 import logging
 
-from PyQt6.QtCore import Qt, pyqtSignal, QSizeF, QSize, QLocale, QUrl
+from PyQt6.QtCore import Qt, pyqtSignal, QSizeF, QSize, QLocale, QUrl, QTimer
 from PyQt6.QtGui import QFont, QPageSize, QPainter, QIcon, QPixmap, QDesktopServices
 from PyQt6.QtWidgets import (
     QWidget,
@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QListWidget,
     QSpinBox,
+    QSlider,
 )
 from PyQt6.QtMultimedia import QMediaDevices, QCamera, QMediaCaptureSession
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -41,7 +42,14 @@ from ui.styles import (
     PRIMARY, PRIMARY_HOVER
 )
 from auto_updater import CURRENT_VERSION
+from camera_utils import (
+    format_to_label,
+    get_camera_format_options,
+    is_low_resolution_camera,
+    resolve_camera_format,
+)
 from path_manager import get_resource_path, get_dynamic_path
+from sound_manager import SoundManager
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +200,8 @@ class SettingWidget(QWidget):
         
         self.config_manager = ConfigManager()
         self.active_camera = None
+        self._pending_camera_resolution = self.config_manager.get("camera_resolution", "auto_max")
+        self._test_sound_manager = SoundManager(self)
 
         self._init_ui()
         self._load_printers()
@@ -336,7 +346,8 @@ class SettingWidget(QWidget):
             "ขั้นตอนการตั้งค่า Google Drive:<br>"
             "2.1. สร้างโฟลเดอร์ใน Google Drive ของคุณเอง<br>"
             "2.2. คลิกขวาแชร์โฟลเดอร์ แล้วเพิ่มอีเมล <a href='copy:photobooth.numedia@gmail.com' style='color: #FF9800; text-decoration: none;'>photobooth.numedia@gmail.com</a> ให้เป็น Editor (ผู้แก้ไข) <i>(คลิกเพื่อคัดลอก)</i><br>"
-            "2.3. นำ ID ของโฟลเดอร์ หรือ Link ของโฟลเดอร์ที่ต้องการเก็บรูป มากรอกในช่องด้านล่าง"
+            "2.3. หากต้องการให้ลูกค้าสแกน QR รับรูปเดี่ยวได้ทันที ให้เปิดแชร์โฟลเดอร์เป็น <b>\"ทุกคนที่มีลิงก์ดูได้ (Viewer)\"</b> ควบคู่กับการแชร์สิทธิ์ Editor ด้านบน<br>"
+            "2.4. นำ ID ของโฟลเดอร์ หรือ Link ของโฟลเดอร์ที่ต้องการเก็บรูป มากรอกในช่องด้านล่าง"
         )
         gdrive_hint.setProperty("cssClass", "muted")
         gdrive_hint.setWordWrap(True)
@@ -486,6 +497,35 @@ class SettingWidget(QWidget):
         self.label_camera_status = QLabel("")
         self.label_camera_status.setProperty("cssClass", "muted")
         camera_layout.addWidget(self.label_camera_status)
+
+        # ความละเอียดกล้อง (Camera Resolution)
+        cam_res_row = QHBoxLayout()
+        cam_res_label = QLabel("ความละเอียดกล้อง:")
+        cam_res_label.setFixedWidth(130)
+        cam_res_row.addWidget(cam_res_label)
+
+        self.combo_camera_resolution = NoScrollComboBox()
+        self.combo_camera_resolution.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.combo_camera_resolution.addItem("อัตโนมัติ (คมชัดสูงสุด)", "auto_max")
+        self.combo_camera_resolution.currentIndexChanged.connect(self._on_camera_resolution_changed)
+        cam_res_row.addWidget(self.combo_camera_resolution, stretch=1)
+        camera_layout.addLayout(cam_res_row)
+
+        # ป้ายแจ้งเตือนหากกล้องส่งภาพสูงสุด <= 1280x720
+        self.label_camera_res_warning = QLabel("")
+        self.label_camera_res_warning.setWordWrap(True)
+        self.label_camera_res_warning.setStyleSheet(
+            "color: #FFD54F; font-size: 13px; font-weight: 500; padding: 4px 2px;"
+        )
+        self.label_camera_res_warning.setVisible(False)
+        camera_layout.addWidget(self.label_camera_res_warning)
+
+        # Checkbox กลับภาพซ้าย-ขวาตอนส่อง (Live View Mirror)
+        self.chk_camera_mirror = QCheckBox("กลับภาพซ้าย-ขวาตอนส่อง (Live View Mirror)")
+        self.chk_camera_mirror.setChecked(True)
+        camera_layout.addWidget(self.chk_camera_mirror)
         
         # เพิ่ม Video Widget สำหรับ Preview กล้อง
         self.video_widget = QVideoWidget()
@@ -500,6 +540,52 @@ class SettingWidget(QWidget):
         camera_layout.addLayout(preview_row)
 
         content_layout.addWidget(grp_camera)
+
+        # ========== Group 4.5: Audio / Sound ==========
+        grp_audio = QGroupBox("")
+        audio_layout = QVBoxLayout(grp_audio)
+        self._add_group_header(
+            audio_layout,
+            get_resource_path(os.path.join("image", "normalSetting.png")),
+            "🔊 เสียง (Audio)",
+        )
+
+        self.chk_sound_enabled = QCheckBox("เปิดใช้งานเสียงทั้งหมด")
+        self.chk_sound_enabled.setChecked(True)
+        self.chk_sound_enabled.stateChanged.connect(self._on_sound_enabled_changed)
+        audio_layout.addWidget(self.chk_sound_enabled)
+
+        self.chk_sound_countdown = QCheckBox("เปิดเสียงนับถอยหลัง (3 วินาทีสุดท้าย)")
+        self.chk_sound_countdown.setChecked(True)
+        audio_layout.addWidget(self.chk_sound_countdown)
+
+        self.chk_sound_shutter = QCheckBox("เปิดเสียงชัตเตอร์ตอนถ่ายภาพ")
+        self.chk_sound_shutter.setChecked(True)
+        audio_layout.addWidget(self.chk_sound_shutter)
+
+        vol_row = QHBoxLayout()
+        vol_label = QLabel("ระดับความดังเสียง:")
+        vol_label.setFixedWidth(130)
+        vol_row.addWidget(vol_label)
+
+        self.slider_sound_volume = QSlider(Qt.Orientation.Horizontal)
+        self.slider_sound_volume.setRange(0, 100)
+        self.slider_sound_volume.setValue(80)
+        self.slider_sound_volume.valueChanged.connect(self._on_sound_volume_changed)
+        vol_row.addWidget(self.slider_sound_volume, stretch=1)
+
+        self.lbl_sound_volume = QLabel("80%")
+        self.lbl_sound_volume.setFixedWidth(48)
+        self.lbl_sound_volume.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vol_row.addWidget(self.lbl_sound_volume)
+
+        self.btn_test_sound = QPushButton("🔊 ทดสอบเสียง")
+        self.btn_test_sound.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_test_sound.clicked.connect(self._on_test_sound_clicked)
+        vol_row.addWidget(self.btn_test_sound)
+
+        audio_layout.addLayout(vol_row)
+        content_layout.addWidget(grp_audio)
 
         # ========== Group 5: Template Upload ==========
         grp_template = QGroupBox("")
@@ -700,6 +786,29 @@ class SettingWidget(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
+    def _on_sound_enabled_changed(self, _state=None) -> None:
+        """เปิด/ปิดการควบคุมเสียงย่อยตาม Master Switch"""
+        enabled = self.chk_sound_enabled.isChecked()
+        self.chk_sound_countdown.setEnabled(enabled)
+        self.chk_sound_shutter.setEnabled(enabled)
+        self.slider_sound_volume.setEnabled(enabled)
+        self.btn_test_sound.setEnabled(enabled)
+
+    def _on_sound_volume_changed(self, value: int) -> None:
+        self.lbl_sound_volume.setText(f"{value}%")
+
+    def _on_test_sound_clicked(self) -> None:
+        """ทดสอบเล่นเสียงนับถอยหลังตามด้วยเสียงชัตเตอร์ด้วยระดับเสียงปัจจุบัน"""
+        vol = self.slider_sound_volume.value()
+        self._test_sound_manager.configure(
+            enabled=True,
+            countdown_enabled=True,
+            shutter_enabled=True,
+            volume_0_100=vol,
+        )
+        self._test_sound_manager.play_countdown_beep()
+        QTimer.singleShot(260, self._test_sound_manager.play_shutter)
+
     def _on_password_toggle(self, state) -> None:
         """แสดง/ซ่อนช่องใส่รหัสผ่านตาม checkbox"""
         is_enabled = self.chk_password_enabled.isChecked()
@@ -835,16 +944,80 @@ class SettingWidget(QWidget):
         if cameras:
             self._on_camera_changed(self.combo_camera.currentIndex())
 
+    def _populate_camera_resolutions(self, cam_device) -> None:
+        """อัปเดตรายการความละเอียดของกล้องที่เลือก และแจ้งเตือนหากความละเอียดสูงสุด <= 1280x720"""
+        self.combo_camera_resolution.blockSignals(True)
+        self.combo_camera_resolution.clear()
+        self.combo_camera_resolution.addItem("อัตโนมัติ (คมชัดสูงสุด)", "auto_max")
+
+        if cam_device is not None:
+            options = get_camera_format_options(cam_device)
+            for label, key, _fmt in options:
+                self.combo_camera_resolution.addItem(label, key)
+
+            is_low, max_w, max_h = is_low_resolution_camera(cam_device.videoFormats())
+            if is_low:
+                self.label_camera_res_warning.setText(
+                    f"⚠️ ไดรเวอร์กล้องนี้ส่งภาพสูงสุด {max_w}x{max_h} "
+                    f"(หากใช้กล้อง DSLR ผ่าน Webcam Utility แนะนำต่อ HDMI Capture Card เพื่อความคมชัด 1080p/4K)"
+                )
+                self.label_camera_res_warning.setVisible(True)
+            else:
+                self.label_camera_res_warning.setText("")
+                self.label_camera_res_warning.setVisible(False)
+        else:
+            self.label_camera_res_warning.setText("")
+            self.label_camera_res_warning.setVisible(False)
+
+        # คืนค่าที่เลือกไว้ (ถ้าหาไม่เจอให้กลับไป auto_max)
+        target_key = self._pending_camera_resolution or "auto_max"
+        idx = self.combo_camera_resolution.findData(target_key)
+        self.combo_camera_resolution.setCurrentIndex(idx if idx >= 0 else 0)
+        self.combo_camera_resolution.blockSignals(False)
+
+    def _apply_preview_camera_format(self, cam_device) -> None:
+        """นำ CameraFormat ที่เลือกไปตั้งค่าให้กับ active_camera ในหน้า Setting"""
+        if not self.active_camera or cam_device is None:
+            return
+        res_key = self.combo_camera_resolution.currentData() or "auto_max"
+        selected_fmt = resolve_camera_format(cam_device.videoFormats(), res_key)
+        if selected_fmt is not None:
+            try:
+                self.active_camera.setCameraFormat(selected_fmt)
+                logger.info("Setting preview ใช้กล้อง %s ความละเอียด %s", cam_device.description(), format_to_label(selected_fmt))
+            except Exception as e:
+                logger.warning("ไม่สามารถตั้งค่า CameraFormat ในหน้าพรีวิวได้: %s", e)
+
     def _on_camera_changed(self, index: int):
-        """เมื่อเปลี่ยนกล้อง ให้รัน Preview ใหม่"""
+        """เมื่อเปลี่ยนกล้อง ให้รีเฟรชตัวเลือกความละเอียดและรัน Preview ใหม่"""
         self._stop_camera()
-            
+
         cameras = QMediaDevices.videoInputs()
         if 0 <= index < len(cameras):
             cam_device = cameras[index]
+            self._populate_camera_resolutions(cam_device)
             self.active_camera = QCamera(cam_device)
+            self._apply_preview_camera_format(cam_device)
             self.camera_session.setCamera(self.active_camera)
             self.active_camera.start()
+        else:
+            self._populate_camera_resolutions(None)
+
+    def _on_camera_resolution_changed(self, index: int):
+        """เมื่อเปลี่ยนความละเอียดกล้อง ให้ apply format ใหม่กับพรีวิวทดสอบทันที"""
+        res_key = self.combo_camera_resolution.itemData(index) or "auto_max"
+        self._pending_camera_resolution = res_key
+
+        cam_idx = self.combo_camera.currentIndex()
+        cameras = QMediaDevices.videoInputs()
+        if 0 <= cam_idx < len(cameras) and self.active_camera:
+            cam_device = cameras[cam_idx]
+            was_active = self.active_camera.isActive()
+            if was_active:
+                self.active_camera.stop()
+            self._apply_preview_camera_format(cam_device)
+            if was_active:
+                self.active_camera.start()
             
     def _stop_camera(self):
         """หยุดกล้องเพื่อคืนทรัพยากรให้หน้าอื่น"""
@@ -996,10 +1169,20 @@ class SettingWidget(QWidget):
         self.spin_countdown.setValue(countdown)
                 
         camera_name = self.config_manager.get("camera_name", "")
+        self._pending_camera_resolution = self.config_manager.get("camera_resolution", "auto_max")
         if camera_name and camera_name != "— ไม่พบกล้อง Webcam —":
             idx = self.combo_camera.findText(camera_name)
             if idx >= 0:
                 self.combo_camera.setCurrentIndex(idx)
+        res_idx = self.combo_camera_resolution.findData(self._pending_camera_resolution)
+        self.combo_camera_resolution.setCurrentIndex(res_idx if res_idx >= 0 else 0)
+        self.chk_camera_mirror.setChecked(self.config_manager.get("camera_mirror_live", True))
+        self.chk_sound_enabled.setChecked(self.config_manager.get("sound_enabled", True))
+        self.chk_sound_countdown.setChecked(self.config_manager.get("sound_countdown_enabled", True))
+        self.chk_sound_shutter.setChecked(self.config_manager.get("sound_shutter_enabled", True))
+        vol = int(self.config_manager.get("sound_volume", 80))
+        self.slider_sound_volume.setValue(max(0, min(100, vol)))
+        self._on_sound_enabled_changed()
 
     def get_settings(self) -> dict:
         """ดึงค่า settings ปัจจุบันทั้งหมด
@@ -1039,6 +1222,12 @@ class SettingWidget(QWidget):
             "print_copies": self.spin_copies.value(),
             "countdown_seconds": self.spin_countdown.value(),
             "camera_name": camera_name,
+            "camera_resolution": self.combo_camera_resolution.currentData() or "auto_max",
+            "camera_mirror_live": self.chk_camera_mirror.isChecked(),
+            "sound_enabled": self.chk_sound_enabled.isChecked(),
+            "sound_countdown_enabled": self.chk_sound_countdown.isChecked(),
+            "sound_shutter_enabled": self.chk_sound_shutter.isChecked(),
+            "sound_volume": self.slider_sound_volume.value(),
             "password_enabled": self.chk_password_enabled.isChecked(),
             "admin_password": self.input_admin_password.text().strip() or "1234",
         }
@@ -1085,10 +1274,30 @@ class SettingWidget(QWidget):
         if "countdown_seconds" in settings:
             self.spin_countdown.setValue(settings["countdown_seconds"])
                 
+        if "camera_resolution" in settings:
+            self._pending_camera_resolution = settings["camera_resolution"] or "auto_max"
+
         if "camera_name" in settings:
             idx = self.combo_camera.findText(settings["camera_name"])
             if idx >= 0:
                 self.combo_camera.setCurrentIndex(idx)
+
+        if "camera_resolution" in settings:
+            res_idx = self.combo_camera_resolution.findData(self._pending_camera_resolution)
+            self.combo_camera_resolution.setCurrentIndex(res_idx if res_idx >= 0 else 0)
+
+        if "camera_mirror_live" in settings:
+            self.chk_camera_mirror.setChecked(bool(settings["camera_mirror_live"]))
+
+        if "sound_enabled" in settings:
+            self.chk_sound_enabled.setChecked(bool(settings["sound_enabled"]))
+        if "sound_countdown_enabled" in settings:
+            self.chk_sound_countdown.setChecked(bool(settings["sound_countdown_enabled"]))
+        if "sound_shutter_enabled" in settings:
+            self.chk_sound_shutter.setChecked(bool(settings["sound_shutter_enabled"]))
+        if "sound_volume" in settings:
+            self.slider_sound_volume.setValue(max(0, min(100, int(settings["sound_volume"]))))
+        self._on_sound_enabled_changed()
 
         # อัปเดต Key Bindings ใน UI
         for action_name, btn in self.key_bind_buttons.items():
