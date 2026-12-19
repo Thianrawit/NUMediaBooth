@@ -20,6 +20,8 @@ class ConfigManager:
         "export_path": "",
         "gdrive_folder_id": "",
         "printer_name": "",
+        "print_dpi": 300,
+        "export_dpi": 600,
         "camera_name": "",
         "camera_resolution": "auto_max",
         "camera_mirror_live": True,

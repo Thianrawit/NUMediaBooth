@@ -58,12 +58,20 @@ class ImageProcessorThread(QThread):
     process_finished = pyqtSignal(str)
     process_failed = pyqtSignal(str)
 
-    def __init__(self, template_image_path: str, photo_paths: list[str], layout_config: dict, output_dir: str):
+    def __init__(
+        self,
+        template_image_path: str,
+        photo_paths: list[str],
+        layout_config: dict,
+        output_dir: str,
+        target_dpi: int = 600,
+    ):
         super().__init__()
         self.template_image_path = template_image_path
         self.photo_paths = photo_paths
         self.layout_config = layout_config
         self.output_dir = output_dir
+        self.target_dpi = target_dpi
 
     def run(self):
         try:
@@ -71,7 +79,8 @@ class ImageProcessorThread(QThread):
                 template_image_path=self.template_image_path,
                 photo_paths=self.photo_paths,
                 layout_config=self.layout_config,
-                output_dir=self.output_dir
+                output_dir=self.output_dir,
+                target_dpi=self.target_dpi,
             )
             self.process_finished.emit(output_path)
         except Exception as e:
@@ -402,12 +411,14 @@ class MainWindow(QMainWindow):
             export_dir = os.path.join(os.path.expanduser("~"), "Pictures", "NUMediaBooth_Export")
             
         try:
-            # 5. เริ่มรันงานประมวลผลรูป (Upscaling + Merge) ใน QThread
+            # 5. เริ่มรันงานประมวลผลรูป (ขยาย Canvas ตาม export_dpi + Merge) ใน QThread
+            export_dpi = int(self.config_manager.get("export_dpi", 600))
             self.processor_thread = ImageProcessorThread(
                 template_image_path=self._current_template_path,
                 photo_paths=taken_photos,
                 layout_config=self._current_layout_config,
-                output_dir=export_dir
+                output_dir=export_dir,
+                target_dpi=export_dpi,
             )
             self.processor_thread.process_finished.connect(self._on_processing_finished)
             self.processor_thread.process_failed.connect(self._on_processing_failed)

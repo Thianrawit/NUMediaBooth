@@ -3,20 +3,18 @@ camera_utils.py — ยูทิลิตี้อ่าน จัดอัน�
 ==============================================================================
 - รองรับไดรเวอร์ที่รายงาน FPS เป็น 0.00 (เช่น EOS Webcam Utility, Virtual Camera)
   โดยไม่คัดทิ้ง (ถือว่า 0.0 คือไม่ระบุ FPS / neutral)
-- เลือกความละเอียดสูงสุด (auto_max) พร้อมให้คะแนน FPS และ PixelFormat อย่างเหมาะสม
+- คัดเลือกกลุ่มความละเอียดสูงที่มี FPS ลื่น (>= 24 fps หรือ 0 fps ไม่ระบุ) ก่อนกลุ่มช้า (< 15 fps)
+- ลำดับความสำคัญ PixelFormat (เมื่อความละเอียดและเกณฑ์ FPS เท่ากัน):
+    1) Format_NV12     (เสถียรและใช้ GPU Decode บน Windows/Qt6 ได้ดีที่สุด)
+    2) Format_YUYV / Format_UYVY (เฉพาะเมื่อ FPS >= 24 เท่านั้น)
+    3) Format_YUV420P
+    4) Format_Jpeg     (MJPEG — ตัวสำรองเมื่อ Format ด้านบนไม่มีความละเอียดสูงที่ FPS ลื่น)
+- คง MJPEG (Format_Jpeg) ไว้ใน Dropdown ครบทุกตัวเพื่อรองรับ Webcam / Capture Card USB 2.0
 """
 
 from __future__ import annotations
 
 from typing import Any, Iterable
-
-PIXEL_FORMAT_SCORES: dict[str, int] = {
-    "Format_Jpeg": 5,
-    "Format_NV12": 4,
-    "Format_UYVY": 3,
-    "Format_YUYV": 2,
-    "Format_YUV420P": 1,
-}
 
 PIXEL_FORMAT_SHORT_NAMES: dict[str, str] = {
     "Format_Jpeg": "MJPEG",
@@ -57,41 +55,59 @@ def get_format_resolution(fmt: Any) -> tuple[int, int]:
     return int(res.width()), int(res.height())
 
 
-def _fps_tier(max_fps: float) -> int:
-    """จัดกลุ่ม FPS โดยไม่คัดทิ้ง 0.0 (neutral / unspecified):
-    - >= 24 fps: 3 (ลื่น เหมาะสำหรับ Live Preview)
-    - == 0 fps:  2 (ไดรเวอร์ไม่ระบุ FPS เช่น EOS Webcam Utility / Virtual Cam)
-    - 15..23:    1 (พอใช้ได้)
-    - 0 < f < 15: 0 (ช้า/กระตุก ควรหลีกเลี่ยงหากมีความละเอียดเท่ากันที่เร็วกว่า)
+def _fps_smooth_group(max_fps: float) -> int:
+    """จัดกลุ่มความลื่นไหลของ FPS (เกณฑ์หลัก):
+    - 2: ลื่น (max_fps >= 24) หรือไม่ระบุ FPS (max_fps <= 0 เช่น EOS Webcam Utility)
+    - 1: ปานกลาง (15 <= max_fps < 24)
+    - 0: ช้า/กระตุก (0 < max_fps < 15)
     """
-    if max_fps >= 24.0:
-        return 3
-    if max_fps <= 0.0:
+    if max_fps >= 24.0 or max_fps <= 0.0:
         return 2
     if max_fps >= 15.0:
         return 1
     return 0
 
 
-def format_score(fmt: Any) -> tuple[int, int, int, float]:
-    """คำนวณ tuple คะแนนสำหรับเปรียบเทียบจัดอันดับ (ค่ามาก = ดีกว่า)
+def _pixel_format_score(pix_name: str, max_fps: float) -> int:
+    """ลำดับความสำคัญ PixelFormat (สูง -> ต่ำ):
+    1) Format_NV12               -> 4
+    2) Format_YUYV / Format_UYVY -> 3 (ใช้เฉพาะเมื่อ max_fps >= 24 เท่านั้น; ต่ำกว่านั้นได้ 0)
+    3) Format_YUV420P            -> 2
+    4) Format_Jpeg (MJPEG)       -> 1
+    อื่นๆ                        -> 0
+    """
+    if pix_name == "Format_NV12":
+        return 4
+    if pix_name in ("Format_YUYV", "Format_UYVY"):
+        return 3 if max_fps >= 24.0 else 0
+    if pix_name == "Format_YUV420P":
+        return 2
+    if pix_name == "Format_Jpeg":
+        return 1
+    return 0
+
+
+def format_score(fmt: Any) -> tuple[int, int, int, int, float]:
+    """คำนวณ tuple คะแนนสำหรับเปรียบเทียบจัดอันดับโหมด auto_max (ค่ามาก = ดีกว่า)
 
     เกณฑ์:
-        1) พื้นที่พิกเซล width * height สูงสุดเป็นหลัก
-        2) ลำดับชั้น FPS: >=24 > 0 (unspecified) > 15..23 > (0..15)
-        3) คะแนน PixelFormat (Jpeg > NV12 > UYVY > YUYV > YUV420P)
-        4) maxFrameRate สูงกว่า
+        1) กลุ่ม FPS ลื่น (max_fps >= 24 หรือ == 0) > ปานกลาง (15..23) > ช้า (< 15)
+        2) พื้นที่พิกเซล width * height สูงสุดในกลุ่มเดียวกัน
+        3) หากความละเอียดเท่ากันในกลุ่มลื่น ให้ FPS ที่ระบุ >= 24 มาก่อน FPS == 0 (unspecified)
+        4) ลำดับ PixelFormat: NV12 > YUYV/UYVY (เฉพาะ >=24fps) > YUV420P > MJPEG
+        5) maxFrameRate สูงกว่า
     """
     w, h = get_format_resolution(fmt)
     area = w * h
     max_fps = float(fmt.maxFrameRate())
-    fps_priority = _fps_tier(max_fps)
-    pix_score = PIXEL_FORMAT_SCORES.get(get_pixel_format_name(fmt), 0)
-    return (area, fps_priority, pix_score, max_fps)
+    fps_group = _fps_smooth_group(max_fps)
+    fps_known_smooth = 1 if max_fps >= 24.0 else 0
+    pix_score = _pixel_format_score(get_pixel_format_name(fmt), max_fps)
+    return (fps_group, area, fps_known_smooth, pix_score, max_fps)
 
 
 def rank_camera_formats(formats: Iterable[Any]) -> list[Any]:
-    """คัดกรอง format ที่ขนาดถูกต้อง (>0) และเรียงจากดีที่สุดไปน้อยที่สุด"""
+    """คัดกรอง format ที่ขนาดถูกต้อง (>0) และเรียงจากดีที่สุดไปน้อยที่สุด (ไม่ตัด MJPEG ออก)"""
     valid = []
     for fmt in formats or []:
         w, h = get_format_resolution(fmt)
@@ -130,7 +146,7 @@ def format_to_label(fmt: Any) -> str:
 
 
 def get_camera_format_options(camera_device: Any) -> list[tuple[str, str, Any]]:
-    """ดึงรายการตัวเลือก format จาก camera_device เรียงจากคมชัดสูงสุดลงมา (ไม่ซ้ำ key)
+    """ดึงรายการตัวเลือก format จาก camera_device เรียงจากดีที่สุดลงมา (ไม่ซ้ำ key และไม่ตัด MJPEG)
 
     Returns:
         list ของ (label, key, fmt)
@@ -186,10 +202,14 @@ def resolve_camera_format(formats: Iterable[Any], resolution_key: str = "auto_ma
 
 def get_max_resolution(formats: Iterable[Any]) -> tuple[int, int]:
     """คืนขนาด (width, height) ของ format ที่พื้นที่พิกเซลใหญ่ที่สุด (หรือ (0, 0) ถ้าไม่มี)"""
-    best = select_best_format(formats)
-    if best is None:
+    valid = []
+    for fmt in formats or []:
+        w, h = get_format_resolution(fmt)
+        if w > 0 and h > 0:
+            valid.append((w, h))
+    if not valid:
         return (0, 0)
-    return get_format_resolution(best)
+    return max(valid, key=lambda wh: wh[0] * wh[1])
 
 
 def is_low_resolution_camera(formats: Iterable[Any], threshold_w: int = 1280, threshold_h: int = 720) -> tuple[bool, int, int]:

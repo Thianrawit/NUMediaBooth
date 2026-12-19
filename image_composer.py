@@ -225,6 +225,23 @@ def _load_image(path: str, label: str = "image") -> Image.Image:
         raise ErrorClass(f"เปิดไฟล์ {label} ไม่ได้: {path} — {e}") from e
 
 
+def compute_target_canvas_size(orig_w: int, orig_h: int, target_dpi: int = 600) -> tuple[int, int]:
+    """คำนวณขนาด Canvas เป้าหมายสำหรับสัดส่วน 4x6 นิ้วตาม target_dpi และทิศทางของ Template
+
+    - target_dpi >= 600: แนวตั้ง (2400, 3600) / แนวนอน (3600, 2400)
+      (หาก Template ต้นฉบับใหญ่กว่านี้อยู่แล้ว ให้คงขนาดตาม Template ต้นฉบับ ห้ามย่อทิ้ง)
+    - target_dpi == 300 (หรือ < 600): แนวตั้ง (1200, 1800) / แนวนอน (1800, 1200)
+    """
+    is_landscape = orig_w > orig_h
+    if target_dpi >= 600:
+        base_w, base_h = (3600, 2400) if is_landscape else (2400, 3600)
+        if orig_w > base_w or orig_h > base_h:
+            return (orig_w, orig_h)
+        return (base_w, base_h)
+
+    return (1800, 1200) if is_landscape else (1200, 1800)
+
+
 def _fit_photo_to_slot(
     photo: Image.Image,
     slot_width: int,
@@ -290,33 +307,28 @@ def merge_photobooth(
     fit_mode: str = "cover",
     output_format: str = "PNG",
     jpeg_quality: int = 95,
+    target_dpi: int = 600,
 ) -> str:
     """รวมรูปถ่ายจากกล้องเข้ากับกรอบ Template แล้ว Export เป็นไฟล์ใหม่
 
     ขั้นตอนการทำงาน:
         1. Validate layout_config
-        2. สร้าง canvas (RGBA) ขนาดเท่า template
-        3. โหลดรูปถ่ายแต่ละรูป → Resize ให้พอดี slot → วางบน canvas (เลเยอร์ล่าง)
-        4. วาง template frame ทับบน canvas (เลเยอร์บนสุด — overlay)
-        5. Export เซฟไฟล์ลง output_dir
+        2. โหลด Template ต้นฉบับ และคำนวณขนาด Canvas เป้าหมายตาม target_dpi (เช่น 600 DPI -> 2400x3600)
+        3. สร้าง Canvas (RGBA) ขนาดเป้าหมายก่อน เพื่อให้รูปถ่ายบุคคลได้ความละเอียดเต็มที่
+        4. Scale พิกัด Slot อัตโนมัติ (ไม่เขียนทับ .json เดิม) → โหลดรูปถ่าย → Resize/Crop → หมุน → วางลง Canvas
+        5. ขยายเฉพาะไฟล์กรอบ Template PNG เป็นขนาดเป้าหมายด้วย LANCZOS แล้ว alpha_composite ทับบนสุด
+        6. Export เซฟไฟล์ลง output_dir พร้อมฝัง DPI และ sRGB ICC profile
 
     Args:
         template_image_path: Path ไปยังรูปกรอบ PNG (พื้นโปร่งใส) จาก Canva
         photo_paths: List ของ path รูปถ่ายจากกล้อง
         layout_config: Dictionary ที่บอกจำนวนรูปและพิกัดการวาง
-            ตัวอย่าง:
-            {
-                "total_photos": 2,
-                "slots": [
-                    {"x": 100, "y": 150, "width": 400, "height": 300},
-                    {"x": 550, "y": 150, "width": 400, "height": 300},
-                ]
-            }
         output_dir: โฟลเดอร์สำหรับเซฟไฟล์ output (default: "output")
         output_filename: ชื่อไฟล์ output (ถ้าไม่ระบุจะ auto-generate จาก timestamp)
         fit_mode: วิธี fit รูปถ่ายลง slot — "cover" | "contain" | "stretch"
         output_format: ฟอร์แมตไฟล์ output — "PNG" | "JPEG" (default: "PNG")
         jpeg_quality: คุณภาพ JPEG 1-100 (default: 95, ใช้เฉพาะ format JPEG)
+        target_dpi: ความละเอียดเป้าหมายของไฟล์ Master — 600 (default) หรือ 300
 
     Returns:
         str — absolute path ของไฟล์ output ที่เซฟเรียบร้อย
@@ -328,7 +340,7 @@ def merge_photobooth(
         ExportError: เซฟไฟล์ไม่ได้
     """
     # ========== 1. Validate ==========
-    logger.info("เริ่มต้น merge_photobooth")
+    logger.info("เริ่มต้น merge_photobooth (target_dpi=%s)", target_dpi)
     logger.info("Template: %s", template_image_path)
     logger.info("Photos: %s", photo_paths)
 
@@ -348,17 +360,30 @@ def merge_photobooth(
     if output_format not in ("PNG", "JPEG"):
         raise ExportError(f"output_format ต้องเป็น 'PNG' หรือ 'JPEG' แต่ได้รับ '{output_format}'")
 
-    # ========== 2. Load Template ==========
+    try:
+        resolved_dpi = int(target_dpi)
+        if resolved_dpi <= 0:
+            resolved_dpi = 600
+    except (TypeError, ValueError):
+        resolved_dpi = 600
+
+    # ========== 2. Load Template & คำนวณขนาด Canvas เป้าหมาย ==========
     template = _load_image(template_image_path, label="template")
     template = _normalize_photo_srgb(template)
-    canvas_width, canvas_height = template.size
-    logger.info("Template size: %dx%d", canvas_width, canvas_height)
+    orig_w, orig_h = template.size
+    target_w, target_h = compute_target_canvas_size(orig_w, orig_h, resolved_dpi)
+    scale_x = target_w / float(orig_w)
+    scale_y = target_h / float(orig_h)
+    logger.info(
+        "Template size: %dx%d -> Target Canvas (%d DPI): %dx%d (scale=%.3fx, %.3fy)",
+        orig_w, orig_h, resolved_dpi, target_w, target_h, scale_x, scale_y,
+    )
 
-    # ========== 3. สร้าง Canvas (เลเยอร์ล่าง) ==========
+    # ========== 3. สร้าง Canvas ความละเอียดสูง (เลเยอร์ล่าง) ก่อนวางรูปถ่าย ==========
     # พื้นหลังสีขาวทึบ เพื่อไม่ให้เห็นเป็นสีดำตรงส่วนที่ไม่มีรูป
-    canvas = Image.new("RGBA", (canvas_width, canvas_height), (255, 255, 255, 255))
+    canvas = Image.new("RGBA", (target_w, target_h), (255, 255, 255, 255))
 
-    # ========== 4. วางรูปถ่ายลง Slot (Linked Slots รองรับ) ==========
+    # ========== 4. วางรูปถ่ายลง Slot ที่ Scale พิกัดแล้ว (ไม่แก้ไข .json ต้นฉบับ) ==========
     for i, slot in enumerate(slots):
         # อ่าน photo_index จาก slot data; backward compatible ถ้าไม่มีให้ใช้ i
         photo_idx = slot.get("photo_index", i)
@@ -372,39 +397,44 @@ def merge_photobooth(
             photo_idx = i % len(photo_paths)
         
         photo_path = photo_paths[photo_idx]
+
+        # Scale พิกัด Slot เฉพาะตอนคำนวณ (ห้ามเขียนทับ dict เดิม)
+        scaled_x = int(round(slot["x"] * scale_x))
+        scaled_y = int(round(slot["y"] * scale_y))
+        scaled_w = max(1, int(round(slot["width"] * scale_x)))
+        scaled_h = max(1, int(round(slot["height"] * scale_y)))
         
         logger.info(
-            "กำลังวางรูป [%d/%d]: %s (photo_index=%d) → slot(%d, %d, %dx%d)",
+            "กำลังวางรูป [%d/%d]: %s (photo_index=%d) → scaled slot(%d, %d, %dx%d)",
             i + 1, len(slots), photo_path, photo_idx,
-            slot["x"], slot["y"], slot["width"], slot["height"],
+            scaled_x, scaled_y, scaled_w, scaled_h,
         )
 
         photo = _load_image(photo_path, label=f"photo[{photo_idx}]")
         photo = _normalize_photo_srgb(photo)
 
-        # Resize + Crop ให้พอดี slot
+        # Resize + Crop รูปความละเอียดเต็มจากกล้องให้พอดีขนาด Slot ที่ขยายแล้ว (LANCZOS)
         fitted = _fit_photo_to_slot(
             photo,
-            slot_width=slot["width"],
-            slot_height=slot["height"],
+            slot_width=scaled_w,
+            slot_height=scaled_h,
             fit_mode=fit_mode,
         )
 
-        # หมุนภาพ (ถ้าระบุ)
+        # หมุนภาพที่ความละเอียดสูงแล้ว (ถ้าระบุ)
         angle = slot.get("angle", 0)
         if angle != 0:
             # Pillow: positive angle is counter-clockwise. QGraphicsItem: positive is clockwise.
-            # So rotate by -angle
             fitted = fitted.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
             
-            # คำนวณพิกัดมุมบนซ้ายใหม่ เพื่อให้จุดกึ่งกลางของภาพที่หมุน ตรงกับจุดกึ่งกลางของ Slot พอดี
-            center_x = slot["x"] + slot["width"] / 2
-            center_y = slot["y"] + slot["height"] / 2
-            pos_x = int(center_x - fitted.width / 2)
-            pos_y = int(center_y - fitted.height / 2)
+            # คำนวณพิกัดมุมบนซ้ายใหม่ เพื่อให้จุดกึ่งกลางของภาพที่หมุนตรงกับจุดกึ่งกลางของ Slot พอดี
+            center_x = scaled_x + scaled_w / 2.0
+            center_y = scaled_y + scaled_h / 2.0
+            pos_x = int(round(center_x - fitted.width / 2.0))
+            pos_y = int(round(center_y - fitted.height / 2.0))
         else:
-            pos_x = int(slot["x"])
-            pos_y = int(slot["y"])
+            pos_x = scaled_x
+            pos_y = scaled_y
 
         # วางลง canvas โดยใช้ mask ให้รักษาขอบที่โปร่งใสจากการหมุน
         canvas.paste(fitted, (pos_x, pos_y), mask=fitted)
@@ -413,21 +443,17 @@ def merge_photobooth(
         photo.close()
         fitted.close()
 
-    # ========== 5. Overlay Template Frame ทับด้านบน ==========
+    # ========== 5. ขยายเฉพาะกรอบ Template เป็นขนาด Canvas แล้ว Overlay ทับด้านบน ==========
+    if template.size != (target_w, target_h):
+        logger.info("ขยายกรอบ Template จาก %dx%d เป็น %dx%d (LANCZOS)", orig_w, orig_h, target_w, target_h)
+        resized_template = template.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        template.close()
+        template = resized_template
+
     # ใช้ alpha_composite เพื่อรักษาความโปร่งใสของ template
     canvas = Image.alpha_composite(canvas, template)
     template.close()
-    
-    # คงขนาดตาม Template จริงหาก >= 1200x1800 (รองรับ 2400x3600 ฯลฯ ในอนาคต)
-    # หาก Template เล็กกว่า 1200x1800 (หรือ 1800x1200 แนวนอน) ค่อยขยายให้ได้มาตรฐาน 300 DPI (4x6 นิ้ว)
-    min_w, min_h = (1800, 1200) if canvas.width > canvas.height else (1200, 1800)
-    if canvas.width < min_w or canvas.height < min_h:
-        logger.info("ปรับขนาดรูปผลลัพธ์เป็น %dx%d พิกเซล", min_w, min_h)
-        canvas = canvas.resize((min_w, min_h), Image.Resampling.LANCZOS)
-    else:
-        logger.info("คงขนาดรูปผลลัพธ์ตาม Template จริง: %dx%d พิกเซล", canvas.width, canvas.height)
-        
-    logger.info("Overlay template frame เรียบร้อย")
+    logger.info("Overlay template frame เรียบร้อย (%dx%d @ %d DPI)", target_w, target_h, resolved_dpi)
 
     # ========== 6. Export ==========
     try:
@@ -448,7 +474,7 @@ def merge_photobooth(
         if output_format == "JPEG":
             # JPEG ไม่รองรับ alpha → แปลงเป็น RGB ก่อน
             rgb_canvas = canvas.convert("RGB")
-            save_kwargs = {"format": "JPEG", "quality": jpeg_quality, "dpi": (300, 300)}
+            save_kwargs = {"format": "JPEG", "quality": jpeg_quality, "dpi": (resolved_dpi, resolved_dpi)}
             if srgb_icc:
                 save_kwargs["icc_profile"] = srgb_icc
             try:
@@ -458,7 +484,7 @@ def merge_photobooth(
                 rgb_canvas.save(output_path, **save_kwargs)
             rgb_canvas.close()
         else:
-            save_kwargs = {"format": "PNG", "dpi": (300, 300)}
+            save_kwargs = {"format": "PNG", "dpi": (resolved_dpi, resolved_dpi)}
             if srgb_icc:
                 save_kwargs["icc_profile"] = srgb_icc
             try:

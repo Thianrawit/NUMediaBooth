@@ -21,12 +21,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image, ImageCms
 from PyQt6.QtCore import QSize
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtWidgets import QApplication
 
 import camera_utils
 import gdrive_module
 import image_composer
+import printer_module
 from sound_manager import SoundManager
 from ui.capture_widget import (
     CameraCaptureWidget,
@@ -35,6 +36,7 @@ from ui.capture_widget import (
     compute_processing_font_px,
 )
 from ui.finish_widget import FinishWidget, generate_qr_pixmap
+from ui.setting_widget import CameraTroubleshootDialog
 from ui.styles import compute_ui_scale, scaled_px
 
 
@@ -148,6 +150,45 @@ class TestV2Upgrades(unittest.TestCase):
         # >=24fps (30fps) ต้องชนะ 0fps (unspecified) และ 0fps ต้องชนะ <15fps (10fps)
         self.assertEqual(ranked, [f_fast, f_zero, f_slow])
 
+    def test_camera_utils_nv12_priority_over_mjpeg_and_fallbacks(self) -> None:
+        # 1) 1920x1080 @ 30fps: NV12 ต้องชนะ YUYV/UYVY > YUV420P > MJPEG และต้องไม่ตัด MJPEG ออกจาก dropdown
+        f_mjpeg = _MockCameraFormat(1920, 1080, 30.0, 30.0, "Format_Jpeg")
+        f_yuv420 = _MockCameraFormat(1920, 1080, 30.0, 30.0, "Format_YUV420P")
+        f_yuyv = _MockCameraFormat(1920, 1080, 30.0, 30.0, "Format_YUYV")
+        f_nv12 = _MockCameraFormat(1920, 1080, 30.0, 30.0, "Format_NV12")
+
+        ranked = camera_utils.rank_camera_formats([f_mjpeg, f_yuv420, f_yuyv, f_nv12])
+        self.assertEqual(ranked, [f_nv12, f_yuyv, f_yuv420, f_mjpeg])
+        self.assertIs(camera_utils.select_best_format([f_mjpeg, f_nv12]), f_nv12)
+
+        mock_cam = MagicMock()
+        mock_cam.videoFormats.return_value = [f_mjpeg, f_nv12]
+        options = camera_utils.get_camera_format_options(mock_cam)
+        labels = [lbl for lbl, _k, _f in options]
+        self.assertTrue(any("NV12" in lbl for lbl in labels))
+        self.assertTrue(any("MJPEG" in lbl for lbl in labels), "ห้ามตัด MJPEG ออกจาก Dropdown")
+
+        # 2) NV12 ได้แค่ 5fps แต่ MJPEG ได้ 1920x1080 @ 30fps -> ต้องเลือก MJPEG
+        f_nv12_slow = _MockCameraFormat(1920, 1080, 5.0, 5.0, "Format_NV12")
+        self.assertIs(camera_utils.select_best_format([f_nv12_slow, f_mjpeg]), f_mjpeg)
+
+        # 3) NV12 ได้แค่ 640x480 @ 30fps แต่ MJPEG ได้ 1920x1080 @ 30fps -> ต้องเลือก MJPEG
+        f_nv12_vga = _MockCameraFormat(640, 480, 30.0, 30.0, "Format_NV12")
+        self.assertIs(camera_utils.select_best_format([f_nv12_vga, f_mjpeg]), f_mjpeg)
+
+        # 4) YUYV/UYVY ได้อันดับ 2 เฉพาะเมื่อ FPS >= 24 เท่านั้น (ถ้า FPS == 0 ต้องแพ้ MJPEG)
+        f_yuyv_zero = _MockCameraFormat(1920, 1080, 0.0, 0.0, "Format_YUYV")
+        f_mjpeg_zero = _MockCameraFormat(1920, 1080, 0.0, 0.0, "Format_Jpeg")
+        self.assertIs(camera_utils.select_best_format([f_yuyv_zero, f_mjpeg_zero]), f_mjpeg_zero)
+
+    def test_camera_troubleshoot_dialog_instantiation(self) -> None:
+        dlg = CameraTroubleshootDialog()
+        try:
+            self.assertIn("คำแนะนำ", dlg.windowTitle())
+            self.assertIsNotNone(dlg.btn_close)
+        finally:
+            dlg.deleteLater()
+
     # ------------------------------------------------------------------
     # Phase 4: Sound Manager WAV Fallback & Enable/Disable Config
     # ------------------------------------------------------------------
@@ -214,7 +255,9 @@ class TestV2Upgrades(unittest.TestCase):
                 "slots": [{"x": 300, "y": 300, "width": 600, "height": 1200, "angle": 0}],
             }
 
-            out_path = image_composer.merge_photobooth(tpl_path, [photo_path], layout, output_dir=tmpdir)
+            out_path = image_composer.merge_photobooth(
+                tpl_path, [photo_path], layout, output_dir=tmpdir, target_dpi=300
+            )
             with Image.open(out_path) as out_img:
                 self.assertEqual(out_img.size, (1200, 1800))
                 # ตรวจ DPI = (300, 300)
@@ -237,16 +280,18 @@ class TestV2Upgrades(unittest.TestCase):
                 self.assertGreater(bot_b, 200)
                 self.assertLess(bot_r, 60)
 
-            # 2) ทดสอบ Template ความละเอียดสูง 2400x3600 -> ต้องไม่ถูกย่อทิ้ง!
+            # 2) ทดสอบ Template ความละเอียดสูงกว่า 600 DPI (3000x4500) -> ต้องคงขนาดเดิมไม่ถูกย่อทิ้ง!
             hi_tpl_path = os.path.join(tmpdir, "template_hi.png")
-            Image.new("RGBA", (2400, 3600), (0, 0, 0, 0)).save(hi_tpl_path, format="PNG")
+            Image.new("RGBA", (3000, 4500), (0, 0, 0, 0)).save(hi_tpl_path, format="PNG")
             hi_layout = {
                 "total_photos": 1,
                 "slots": [{"x": 200, "y": 200, "width": 800, "height": 1200, "angle": 0}],
             }
-            hi_out_path = image_composer.merge_photobooth(hi_tpl_path, [photo_path], hi_layout, output_dir=tmpdir)
+            hi_out_path = image_composer.merge_photobooth(
+                hi_tpl_path, [photo_path], hi_layout, output_dir=tmpdir, target_dpi=600
+            )
             with Image.open(hi_out_path) as hi_img:
-                self.assertEqual(hi_img.size, (2400, 3600))
+                self.assertEqual(hi_img.size, (3000, 4500))
 
             # 3) ทดสอบ _normalize_photo_srgb กับ non-sRGB (Lab profile) -> แปลงเป็น RGBA sRGB จริงโดยไม่ error
             #    ค่า LAB (L=128, a=180, b=160) -> เมื่อแปลงสีจริงต้องได้ค่า RGB ที่เปลี่ยนจาก raw byte (128,180,160)
@@ -258,6 +303,111 @@ class TestV2Upgrades(unittest.TestCase):
             self.assertEqual(norm_img.mode, "RGBA")
             self.assertEqual(norm_img.size, (32, 32))
             self.assertNotEqual(norm_img.getpixel((16, 16))[:3], (128, 180, 160))
+
+    def test_image_composer_600dpi_canvas_scaling_and_sharpness(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # สร้างรูปถ่ายความละเอียดสูง 1920x1080 ที่มีรายละเอียดเส้นละเอียด (high-frequency stripes)
+            # เพื่อพิสูจน์ว่าโหมด 600 DPI เก็บรายละเอียดใน Slot ได้คมชัดกว่าโหมด 300 DPI
+            yy, xx = np.mgrid[0:1080, 0:1920]
+            # ลายละเอียดช่วงคาบ 4 พิกเซล (ชัดเจนใน 1920x1080 แต่จะถูกเบลอเมื่อย่อลง slot เล็ก 300 DPI)
+            stripes = (((xx // 2) % 2) * 200 + 25).astype(np.uint8)
+            green_ch = np.full((1080, 1920), 60, dtype=np.uint8)
+            blue_ch = (((yy // 2) % 2) * 180 + 30).astype(np.uint8)
+            hi_photo = Image.fromarray(np.stack([stripes, green_ch, blue_ch], axis=-1), mode="RGB")
+            photo_path = os.path.join(tmpdir, "camera_1080p.png")
+            hi_photo.save(photo_path, format="PNG")
+
+            # ทดสอบทั้ง Template 1200x1800 และ Template ความละเอียดต่ำ 400x600
+            cases = [
+                ("tpl_1200x1800", (1200, 1800), {"x": 300, "y": 600, "width": 600, "height": 450, "angle": 0}),
+                ("tpl_400x600", (400, 600), {"x": 100, "y": 200, "width": 200, "height": 150, "angle": 0}),
+            ]
+
+            for label, (tw, th), slot in cases:
+                # ทำกรอบทึบสีเขียวอ่อนยกเว้นตรง Slot ที่เจาะโปร่งใส (alpha=0)
+                tpl = Image.new("RGBA", (tw, th), (20, 220, 20, 255))
+                sx, sy, sw, sh = slot["x"], slot["y"], slot["width"], slot["height"]
+                hole = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+                tpl.paste(hole, (sx, sy))
+                tpl_path = os.path.join(tmpdir, f"{label}.png")
+                tpl.save(tpl_path, format="PNG")
+
+                layout = {"total_photos": 1, "slots": [dict(slot)]}
+                layout_snapshot = dict(slot)
+
+                out_600 = image_composer.merge_photobooth(
+                    tpl_path, [photo_path], layout, output_dir=tmpdir,
+                    output_filename=f"{label}_600.png", target_dpi=600,
+                )
+                out_300 = image_composer.merge_photobooth(
+                    tpl_path, [photo_path], layout, output_dir=tmpdir,
+                    output_filename=f"{label}_300.png", target_dpi=300,
+                )
+
+                # ต้องไม่เขียนทับ/แก้ไขพิกัดใน layout_config ต้นฉบับ
+                self.assertEqual(layout["slots"][0], layout_snapshot)
+
+                with Image.open(out_600) as img600, Image.open(out_300) as img300:
+                    self.assertEqual(img600.size, (2400, 3600))
+                    self.assertEqual(img300.size, (1200, 1800))
+
+                    dpi600 = img600.info.get("dpi")
+                    self.assertIsNotNone(dpi600)
+                    self.assertAlmostEqual(dpi600[0], 600, delta=1)
+                    self.assertAlmostEqual(dpi600[1], 600, delta=1)
+
+                    # พิกัด Slot ที่สเกลแล้วต้องอยู่ที่ x=[600..1800], y=[1200..2100] (ไม่ไปกองมุมซ้ายบน!)
+                    # 1) มุมซ้ายบน (100, 100) ต้องเป็นสีกรอบเขียว (20, 220, 20)
+                    corner_r, corner_g, corner_b, _ = img600.getpixel((100, 100))
+                    self.assertLess(corner_r, 40)
+                    self.assertGreater(corner_g, 200)
+
+                    # 2) กึ่งกลาง Slot ที่สเกลแล้ว (1200, 1650) ต้องเป็นเนื้อหารูปถ่าย (green ~60 ไม่ใช่สีกรอบ 220)
+                    mid_r, mid_g, mid_b, _ = img600.getpixel((1200, 1650))
+                    self.assertLess(mid_g, 100, f"{label}: รูปถ่ายไม่ได้ถูกวางตรงตำแหน่ง Slot ที่สเกลแล้ว")
+
+                    # 3) เปรียบเทียบความคมชัดในบริเวณ Slot: ขยาย img300 ขึ้นมาเทียบขนาดเดียวกัน (2400x3600)
+                    #    แล้ววัดค่าความต่างระหว่างพิกเซลข้างเคียง (high-frequency detail energy)
+                    roi600 = np.asarray(img600.crop((620, 1220, 1780, 2080)).convert("L"), dtype=np.float32)
+                    img300_up = img300.resize((2400, 3600), Image.Resampling.LANCZOS)
+                    roi300 = np.asarray(img300_up.crop((620, 1220, 1780, 2080)).convert("L"), dtype=np.float32)
+
+                    detail_600 = float(np.mean(np.abs(np.diff(roi600, axis=1))))
+                    detail_300 = float(np.mean(np.abs(np.diff(roi300, axis=1))))
+                    self.assertGreater(
+                        detail_600,
+                        detail_300 * 1.15,
+                        f"{label}: โหมด 600 DPI ({detail_600:.2f}) ควรคมชัดกว่า 300 DPI ({detail_300:.2f})",
+                    )
+
+    # ------------------------------------------------------------------
+    # Printer Module: print_dpi (300 vs 600) & Spooler Image Scaling
+    # ------------------------------------------------------------------
+    def test_printer_module_dpi_and_spool_scaling(self) -> None:
+        self.assertEqual(printer_module.normalize_print_dpi(300), 300)
+        self.assertEqual(printer_module.normalize_print_dpi(600), 600)
+        self.assertEqual(printer_module.normalize_print_dpi("600"), 600)
+        self.assertEqual(printer_module.normalize_print_dpi(999), 300)
+        self.assertEqual(printer_module.normalize_print_dpi(None), 300)
+
+        # ขนาดเป้าหมายสำหรับ 4x6 นิ้ว
+        self.assertEqual(printer_module.compute_spool_target_size("4x6 นิ้ว (4R)", 300, False), (1200, 1800))
+        self.assertEqual(printer_module.compute_spool_target_size("4x6 นิ้ว (4R)", 300, True), (1800, 1200))
+        self.assertEqual(printer_module.compute_spool_target_size("4x6 นิ้ว (4R)", 600, False), (2400, 3600))
+        self.assertEqual(printer_module.compute_spool_target_size("4x6 นิ้ว (4R)", 600, True), (3600, 2400))
+
+        # ภาพ Master 2400x3600 -> สั่งพิมพ์ 300 DPI ต้องย่อเหลือ 1200x1800 เพื่อกัน Spooler ค้าง
+        master_img = QImage(2400, 3600, QImage.Format.Format_RGB32)
+        master_img.fill(0xFFFFFFFF)
+
+        spooled_300 = printer_module.prepare_image_for_spool(master_img, "4x6 นิ้ว (4R)", 300)
+        self.assertEqual((spooled_300.width(), spooled_300.height()), (1200, 1800))
+
+        # ภาพ Master 2400x3600 -> สั่งพิมพ์ 600 DPI ต้องคงขนาด 2400x3600
+        spooled_600 = printer_module.prepare_image_for_spool(master_img, "4x6 นิ้ว (4R)", 600)
+        self.assertEqual((spooled_600.width(), spooled_600.height()), (2400, 3600))
 
     # ------------------------------------------------------------------
     # Phase 6: GDrive JPEG Compression & Mock GAS Response Parsing
@@ -311,6 +461,39 @@ class TestV2Upgrades(unittest.TestCase):
             self.assertEqual(url_err, "")
             self.assertEqual(id_err, "")
             self.assertEqual(msg_err, "Folder not found")
+
+    def test_gdrive_2400x3600_adaptive_jpeg_compression(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # สร้าง Master PNG 600 DPI (2400x3600) จำลองภาพถ่ายจริง
+            png_path = os.path.join(tmpdir, "master_600dpi.png")
+            yy, xx = np.mgrid[0:3600, 0:2400]
+            rng = np.random.default_rng(7)
+            noise = rng.integers(-5, 6, size=(3600, 2400, 3), dtype=np.int16)
+            r = np.clip((xx / 2400.0 * 210 + np.sin(yy / 90.0) * 25).astype(np.int16) + noise[:, :, 0], 0, 255)
+            g = np.clip((yy / 3600.0 * 200 + np.cos(xx / 80.0) * 25).astype(np.int16) + noise[:, :, 1], 0, 255)
+            b = np.clip(((xx + yy) / 6000.0 * 210 + 20).astype(np.int16) + noise[:, :, 2], 0, 255)
+            a = np.full((3600, 2400), 255, dtype=np.uint8)
+            arr = np.stack([r.astype(np.uint8), g.astype(np.uint8), b.astype(np.uint8), a], axis=-1)
+            Image.fromarray(arr, mode="RGBA").save(png_path, format="PNG")
+
+            jpeg_bytes, upload_name = gdrive_module.prepare_upload_jpeg_payload(png_path, quality=89)
+            self.assertEqual(upload_name, "master_600dpi.jpg")
+            self.assertLessEqual(
+                len(jpeg_bytes),
+                gdrive_module.MAX_GAS_UPLOAD_BYTES,
+                "ไฟล์ JPEG จาก Master 2400x3600 ต้องไม่เกินเกณฑ์ 4.5 MB",
+            )
+            with Image.open(io.BytesIO(jpeg_bytes)) as parsed:
+                self.assertEqual(parsed.format, "JPEG")
+                self.assertEqual(parsed.size, (2400, 3600))
+
+            # ทดสอบกลไก auto-fallback ลด quality เป็น 82 เมื่อเกิน max_bytes
+            smaller_bytes, _ = gdrive_module.prepare_upload_jpeg_payload(
+                png_path, quality=90, max_bytes=100, fallback_quality=82
+            )
+            self.assertLess(len(smaller_bytes), len(jpeg_bytes))
 
     # ------------------------------------------------------------------
     # Phase 6: FinishWidget Progressive QR State Transitions

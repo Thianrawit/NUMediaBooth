@@ -15,9 +15,31 @@ logger = logging.getLogger(__name__)
 GAS_WEBAPP_URL = "https://script.google.com/macros/s/AKfycbzQ2G4bDqCR-B0iMXXRgXWTSuE1GFLrxBwaLbItWcGHxLg-Fnxya-BNnJ7TmSLIsvqw/exec"  # <-- ใส่ Web App URL กลางที่นี่
 
 
-def prepare_upload_jpeg_payload(file_path: str, quality: int = 90) -> tuple[bytes, str]:
+MAX_GAS_UPLOAD_BYTES = int(4.5 * 1024 * 1024)  # 4.5 MB เกณฑ์ปลอดภัยสำหรับ GAS Timeout 60 วิ
+
+
+def _encode_jpeg_bytes(rgb_img: Image.Image, quality: int, srgb_icc: bytes | None) -> bytes:
+    buf = io.BytesIO()
+    save_kwargs = {"format": "JPEG", "quality": quality, "optimize": True}
+    if srgb_icc:
+        save_kwargs["icc_profile"] = srgb_icc
+    try:
+        rgb_img.save(buf, **save_kwargs)
+    except Exception:
+        save_kwargs.pop("icc_profile", None)
+        rgb_img.save(buf, **save_kwargs)
+    return buf.getvalue()
+
+
+def prepare_upload_jpeg_payload(
+    file_path: str,
+    quality: int = 89,
+    max_bytes: int = MAX_GAS_UPLOAD_BYTES,
+    fallback_quality: int = 82,
+) -> tuple[bytes, str]:
     """แปลงไฟล์ภาพ (โดยไม่แตะไฟล์ Master ต้นฉบับ) เป็น JPEG sRGB ใน memory (BytesIO)
     เพื่อลดขนาด payload และให้ตรงกับ MIME 'image/jpeg' ของ GAS/Code.gs
+    หากขนาดเกิน max_bytes (ค่าเริ่มต้น 4.5 MB) จะลด JPEG quality เป็น fallback_quality (82) อัตโนมัติ
 
     Returns:
         (jpeg_bytes, jpeg_filename)
@@ -36,18 +58,27 @@ def prepare_upload_jpeg_payload(file_path: str, quality: int = 90) -> tuple[byte
         rgb_bg.paste(normalized_rgba, mask=normalized_rgba.getchannel("A"))
         normalized_rgba.close()
 
-        buf = io.BytesIO()
-        save_kwargs = {"format": "JPEG", "quality": quality, "optimize": True}
         srgb_icc = _get_srgb_icc_bytes()
-        if srgb_icc:
-            save_kwargs["icc_profile"] = srgb_icc
-        try:
-            rgb_bg.save(buf, **save_kwargs)
-        except Exception:
-            save_kwargs.pop("icc_profile", None)
-            rgb_bg.save(buf, **save_kwargs)
+        jpeg_bytes = _encode_jpeg_bytes(rgb_bg, quality=quality, srgb_icc=srgb_icc)
+
+        if len(jpeg_bytes) > max_bytes and quality > fallback_quality:
+            logger.info(
+                "ไฟล์ JPEG (%d quality) ขนาด %.2f MB เกินเกณฑ์ %.2f MB — ลดเป็น quality=%d อัตโนมัติ",
+                quality,
+                len(jpeg_bytes) / (1024 * 1024),
+                max_bytes / (1024 * 1024),
+                fallback_quality,
+            )
+            jpeg_bytes = _encode_jpeg_bytes(rgb_bg, quality=fallback_quality, srgb_icc=srgb_icc)
+
         rgb_bg.close()
-        return buf.getvalue(), jpeg_filename
+        logger.info(
+            "เตรียมไฟล์ JPEG สำหรับอัปโหลดสำเร็จ: %s (%.1f KB / %.2f MB)",
+            jpeg_filename,
+            len(jpeg_bytes) / 1024.0,
+            len(jpeg_bytes) / (1024.0 * 1024.0),
+        )
+        return jpeg_bytes, jpeg_filename
 
 
 def parse_gas_response(result: dict) -> tuple[bool, str, str, str]:
@@ -89,14 +120,17 @@ class GoogleDriveUploadThread(QThread):
 
             logger.info("เริ่มเตรียมไฟล์ JPEG และอัปโหลด %s ไปยัง Google Drive ผ่าน Web App", self.file_path)
 
-            jpeg_bytes, upload_filename = prepare_upload_jpeg_payload(self.file_path, quality=90)
+            jpeg_bytes, upload_filename = prepare_upload_jpeg_payload(self.file_path, quality=89)
             encoded_string = base64.b64encode(jpeg_bytes).decode("utf-8")
 
+            orig_kb = os.path.getsize(self.file_path) / 1024.0
+            jpg_kb = len(jpeg_bytes) / 1024.0
             logger.info(
-                "บีบอัด JPEG สำหรับอัปโหลดสำเร็จ: %s (%d bytes -> %d bytes)",
+                "บีบอัด JPEG สำหรับอัปโหลดสำเร็จ: %s (Master %.1f KB -> Upload %.1f KB / %.2f MB)",
                 upload_filename,
-                os.path.getsize(self.file_path),
-                len(jpeg_bytes),
+                orig_kb,
+                jpg_kb,
+                jpg_kb / 1024.0,
             )
 
             payload = {

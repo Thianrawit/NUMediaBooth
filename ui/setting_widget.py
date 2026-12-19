@@ -14,6 +14,8 @@ from PyQt6.QtCore import Qt, pyqtSignal, QSizeF, QSize, QLocale, QUrl, QTimer
 from PyQt6.QtGui import QFont, QPageSize, QPainter, QIcon, QPixmap, QDesktopServices
 from PyQt6.QtWidgets import (
     QWidget,
+    QDialog,
+    QFrame,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -37,8 +39,8 @@ from PyQt6.QtWidgets import QCheckBox, QApplication
 from config_manager import ConfigManager
 from ui.raw_images_dialog import RawImagesDialog
 from ui.styles import (
-    BG_INPUT, BG_HOVER,
-    TEXT_PRIMARY, BORDER,
+    BG_DARK, BG_CARD, BG_INPUT, BG_HOVER,
+    TEXT_PRIMARY, TEXT_SECONDARY, BORDER,
     PRIMARY, PRIMARY_HOVER
 )
 from auto_updater import CURRENT_VERSION
@@ -57,6 +59,118 @@ class NoScrollComboBox(QComboBox):
     """QComboBox ที่ป้องกันการเลื่อนลูกกลิ้งเมาส์แล้วเปลี่ยนค่าโดยไม่ตั้งใจ"""
     def wheelEvent(self, event):
         event.ignore()
+
+
+class CameraTroubleshootDialog(QDialog):
+    """หน้าต่างคำแนะนำการแก้ปัญหากล้องและ Capture Card โทน Dark/Orange"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("💡 คำแนะนำการแก้ปัญหากล้อง")
+        self.setMinimumSize(620, 460)
+        self.resize(680, 520)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {BG_DARK};
+                color: {TEXT_PRIMARY};
+                font-family: "Google Sans", "Segoe UI", sans-serif;
+            }}
+            QFrame#GuideCard {{
+                background-color: {BG_CARD};
+                border: 1px solid {BORDER};
+                border-left: 4px solid {PRIMARY};
+                border-radius: 10px;
+                padding: 12px 14px;
+            }}
+            QLabel#GuideTitle {{
+                color: {PRIMARY};
+                font-size: 20px;
+                font-weight: 800;
+            }}
+            QLabel#ItemTitle {{
+                color: {TEXT_PRIMARY};
+                font-size: 15px;
+                font-weight: 700;
+            }}
+            QLabel#ItemDesc {{
+                color: {TEXT_SECONDARY};
+                font-size: 14px;
+            }}
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(14)
+
+        title = QLabel("💡 คำแนะนำการแก้ปัญหากล้อง & Capture Card")
+        title.setObjectName("GuideTitle")
+        layout.addWidget(title)
+
+        items = [
+            (
+                "1. อาการภาพกระตุก / กระพริบเป็นสีดำ",
+                "เปลี่ยนความละเอียดกล้องจาก \"อัตโนมัติ\" ไปเลือกตัวเลือกที่ลงท้ายด้วย "
+                "<b style='color:#FFFFFF;'>NV12</b> (แนะนำที่สุด) หรือ "
+                "<b style='color:#FFFFFF;'>YUYV / UYVY</b> ที่ความเร็ว 24–30 fps",
+            ),
+            (
+                "2. อาการภาพช้ามาก / กระตุกเป็นสโลว์โมชัน (5–10 fps)",
+                "ลองย้ายสายไปเสียบพอร์ต <b style='color:#FFFFFF;'>USB 3.0 (หัวสีฟ้า)</b> "
+                "หรือเลือกตัวเลือกที่ลงท้ายด้วย <b style='color:#FFFFFF;'>MJPEG</b> แทน",
+            ),
+            (
+                "3. อาการภาพไม่ชัด (ตันที่ 720p)",
+                "หากใช้กล้อง DSLR ผ่าน Webcam Utility (เช่น EOS Webcam Utility) "
+                "แนะนำเปลี่ยนไปต่อผ่าน <b style='color:#FFFFFF;'>HDMI Capture Card</b> เพื่อความคมชัด 1080p/4K",
+            ),
+            (
+                "4. อาการจอดำ / เปิดกล้องไม่ติด",
+                "ตรวจสอบว่าไม่ได้เปิดโปรแกรมอื่นแย่งใช้งานกล้องอยู่ (เช่น OBS, Zoom, Windows Camera) "
+                "เช็คสาย HDMI / USB ให้แน่น แล้วกดปุ่มรีเฟรชรายชื่อกล้อง",
+            ),
+        ]
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        container = QWidget()
+        container_layout = QVBoxLayout(container)
+        container_layout.setContentsMargins(0, 0, 6, 0)
+        container_layout.setSpacing(10)
+
+        for heading, desc in items:
+            card = QFrame()
+            card.setObjectName("GuideCard")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(12, 10, 12, 10)
+            card_layout.setSpacing(4)
+
+            lbl_h = QLabel(heading)
+            lbl_h.setObjectName("ItemTitle")
+            lbl_h.setWordWrap(True)
+            card_layout.addWidget(lbl_h)
+
+            lbl_d = QLabel(desc)
+            lbl_d.setObjectName("ItemDesc")
+            lbl_d.setTextFormat(Qt.TextFormat.RichText)
+            lbl_d.setWordWrap(True)
+            card_layout.addWidget(lbl_d)
+
+            container_layout.addWidget(card)
+
+        container_layout.addStretch()
+        scroll.setWidget(container)
+        layout.addWidget(scroll, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_close = QPushButton("ปิดหน้าต่าง")
+        self.btn_close.setProperty("cssClass", "primary")
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setMinimumSize(140, 42)
+        self.btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_close)
+        layout.addLayout(btn_row)
 
 def _get_system_printers() -> list[str]:
     """ดึงรายชื่อเครื่องปริ้นเตอร์ที่ติดตั้งในระบบโดยใช้ QPrinterInfo
@@ -434,6 +548,19 @@ class SettingWidget(QWidget):
         self.combo_media_type.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         media_row.addWidget(self.combo_media_type, stretch=1)
         printer_layout.addLayout(media_row)
+
+        # Print DPI (ความละเอียดการพิมพ์)
+        dpi_row = QHBoxLayout()
+        dpi_label = QLabel("ความละเอียดการพิมพ์ (DPI):")
+        dpi_label.setFixedWidth(160)
+        dpi_row.addWidget(dpi_label)
+
+        self.combo_print_dpi = NoScrollComboBox()
+        self.combo_print_dpi.addItem("300 DPI (มาตรฐาน - พิมพ์ไว แนะนำ)", 300)
+        self.combo_print_dpi.addItem("600 DPI (คมชัดสูงสุด - ใช้เวลาส่งพิมพ์นานขึ้น)", 600)
+        self.combo_print_dpi.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        dpi_row.addWidget(self.combo_print_dpi, stretch=1)
+        printer_layout.addLayout(dpi_row)
         
         # Copies
         copies_row = QHBoxLayout()
@@ -512,6 +639,18 @@ class SettingWidget(QWidget):
         self.combo_camera_resolution.currentIndexChanged.connect(self._on_camera_resolution_changed)
         cam_res_row.addWidget(self.combo_camera_resolution, stretch=1)
         camera_layout.addLayout(cam_res_row)
+
+        # ข้อความช่วยเหลือพร้อมลิงก์เปิดหน้าต่างคำแนะนำการแก้ปัญหากล้อง
+        self.label_camera_guide_hint = QLabel(
+            "💡 หากภาพกระตุกหรือกระพริบเป็นสีดำ กรุณาอ่าน "
+            "<a href='#camera_guide' style='color: #FF6B2B; font-weight: bold; text-decoration: underline;'>คำแนะนำการแก้ไข</a>"
+        )
+        self.label_camera_guide_hint.setProperty("cssClass", "muted")
+        self.label_camera_guide_hint.setWordWrap(True)
+        self.label_camera_guide_hint.setTextFormat(Qt.TextFormat.RichText)
+        self.label_camera_guide_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.label_camera_guide_hint.linkActivated.connect(self._open_camera_troubleshoot_dialog)
+        camera_layout.addWidget(self.label_camera_guide_hint)
 
         # ป้ายแจ้งเตือนหากกล้องส่งภาพสูงสุด <= 1280x720
         self.label_camera_res_warning = QLabel("")
@@ -786,6 +925,11 @@ class SettingWidget(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
+    def _open_camera_troubleshoot_dialog(self, _link: str = "") -> None:
+        """เปิดหน้าต่างคำแนะนำการแก้ปัญหากล้อง/Capture Card"""
+        dialog = CameraTroubleshootDialog(self)
+        dialog.exec()
+
     def _on_sound_enabled_changed(self, _state=None) -> None:
         """เปิด/ปิดการควบคุมเสียงย่อยตาม Master Switch"""
         enabled = self.chk_sound_enabled.isChecked()
@@ -1051,7 +1195,23 @@ class SettingWidget(QWidget):
         templates_dir = get_resource_path(os.path.join("assets", "templates"))
         
         # เปิดหน้าจอ Editor เพื่อลากวาง
+        from PIL import Image as PILImage
         for f in files:
+            # ตรวจสอบความละเอียดกรอบรูป หากต่ำกว่า 1200x1800 px แจ้งเตือนแบบไม่บล็อกการทำงาน
+            try:
+                with PILImage.open(f) as img:
+                    tw, th = img.size
+                if min(tw, th) < 1200 or max(tw, th) < 1800:
+                    QMessageBox.information(
+                        self,
+                        "คำแนะนำความละเอียดกรอบรูป",
+                        f"กรอบรูปนี้มีความละเอียดต่ำ ({tw}x{th} px) "
+                        "ตัวกรอบอาจดูไม่คมเมื่อขยายเป็น 600 DPI "
+                        "แต่รูปถ่ายบุคคลจะยังคงคมชัดเต็มความละเอียดกล้อง",
+                    )
+            except Exception as e:
+                logger.debug("ตรวจสอบขนาดไฟล์ Template ไม่ได้: %s", e)
+
             editor = TemplateEditorDialog(f, templates_dir, self)
             if editor.exec():
                 # ถ้าเซฟสำเร็จ จะเกิดอะไรขึ้นในนั้นเรียบร้อยแล้ว
@@ -1161,6 +1321,10 @@ class SettingWidget(QWidget):
         idx_media = self.combo_media_type.findText(media_type)
         if idx_media >= 0:
             self.combo_media_type.setCurrentIndex(idx_media)
+
+        print_dpi = int(self.config_manager.get("print_dpi", 300))
+        idx_dpi = self.combo_print_dpi.findData(print_dpi)
+        self.combo_print_dpi.setCurrentIndex(idx_dpi if idx_dpi >= 0 else 0)
             
         copies = self.config_manager.get("print_copies", 1)
         self.spin_copies.setValue(copies)
@@ -1219,6 +1383,7 @@ class SettingWidget(QWidget):
             "printer_name": printer_name,
             "paper_size": self.combo_paper_size.currentText(),
             "media_type": self.combo_media_type.currentText(),
+            "print_dpi": int(self.combo_print_dpi.currentData() or 300),
             "print_copies": self.spin_copies.value(),
             "countdown_seconds": self.spin_countdown.value(),
             "camera_name": camera_name,
@@ -1267,6 +1432,14 @@ class SettingWidget(QWidget):
             idx = self.combo_media_type.findText(settings["media_type"])
             if idx >= 0:
                 self.combo_media_type.setCurrentIndex(idx)
+
+        if "print_dpi" in settings:
+            try:
+                dpi_val = int(settings["print_dpi"])
+            except (TypeError, ValueError):
+                dpi_val = 300
+            idx_dpi = self.combo_print_dpi.findData(dpi_val)
+            self.combo_print_dpi.setCurrentIndex(idx_dpi if idx_dpi >= 0 else 0)
                 
         if "print_copies" in settings:
             self.spin_copies.setValue(settings["print_copies"])

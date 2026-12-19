@@ -4,7 +4,7 @@ try:
 except ImportError:
     win32print = None
 
-from PyQt6.QtCore import QSizeF, QMarginsF, QRectF
+from PyQt6.QtCore import Qt, QSizeF, QMarginsF, QRectF
 from PyQt6.QtGui import QColorSpace, QImage, QPainter, QPageSize, QPageLayout
 from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
 
@@ -46,6 +46,73 @@ def _try_set_media_type(printer_name: str, media_type_str: str):
             win32print.ClosePrinter(pHandle)
     except Exception as e:
         logger.debug(f"ไม่สามารถเปลี่ยน MediaType ผ่าน API ได้โดยตรง (อาจติดเรื่องสิทธิ์หรือ Driver ห้าม): {e}")
+
+def normalize_print_dpi(raw_dpi) -> int:
+    """แปลงค่า print_dpi จาก config ให้รองรับ 300 หรือ 600 (fallback เป็น 300)"""
+    try:
+        dpi = int(raw_dpi)
+        if dpi in (300, 600):
+            return dpi
+    except (TypeError, ValueError):
+        pass
+    return 300
+
+
+def compute_spool_target_size(paper_size_str: str, print_dpi: int, is_landscape: bool = False) -> tuple[int, int]:
+    """คำนวณขนาดพิกเซลที่เหมาะสมกับขนาดกระดาษและ print_dpi เพื่อลดภาระ Print Spooler
+
+    ตัวอย่าง:
+        - 4x6 @ 300 DPI (Portrait) -> (1200, 1800)
+        - 4x6 @ 600 DPI (Portrait) -> (2400, 3600)
+    """
+    dpi = normalize_print_dpi(print_dpi)
+    paper = str(paper_size_str or "A4")
+
+    if "2x6" in paper:
+        short_in, long_in = 2.0, 6.0
+    elif "4x6" in paper:
+        short_in, long_in = 4.0, 6.0
+    elif "5x7" in paper:
+        short_in, long_in = 5.0, 7.0
+    elif "A6" in paper:
+        short_in, long_in = 4.13, 5.83
+    elif "A5" in paper:
+        short_in, long_in = 5.83, 8.27
+    else:
+        # A4 default (210 x 297 mm)
+        short_in, long_in = 8.27, 11.69
+
+    w_in, h_in = (long_in, short_in) if is_landscape else (short_in, long_in)
+    return int(round(w_in * dpi)), int(round(h_in * dpi))
+
+
+def prepare_image_for_spool(image: QImage, paper_size_str: str, print_dpi: int) -> QImage:
+    """หากภาพ Master ใหญ่กว่าขนาดที่ต้องใช้สำหรับ paper_size + print_dpi
+    ให้ย่อสำเนาลงด้วย SmoothTransformation เพื่อลด Spool Data และกัน Spooler ค้างบนเครื่อง Inkjet
+    """
+    if image.isNull():
+        return image
+    is_landscape = image.width() > image.height()
+    max_w, max_h = compute_spool_target_size(paper_size_str, print_dpi, is_landscape=is_landscape)
+    if image.width() > max_w or image.height() > max_h:
+        scaled = image.scaled(
+            max_w,
+            max_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        logger.info(
+            "ย่อภาพสำหรับ Spooler (%s @ %d DPI): %dx%d -> %dx%d",
+            paper_size_str,
+            normalize_print_dpi(print_dpi),
+            image.width(),
+            image.height(),
+            scaled.width(),
+            scaled.height(),
+        )
+        return scaled
+    return image
+
 
 def silent_print_photo(image_path: str, config_data: dict) -> bool:
     """
@@ -90,7 +157,20 @@ def silent_print_photo(image_path: str, config_data: dict) -> bool:
 
     # 2. สร้าง QPrinter พร้อมตั้งค่าชื่อเครื่องปริ้นเตอร์ (ใช้โหมด HighResolution เพื่อความคมชัด)
     printer = QPrinter(printer_info, QPrinter.PrinterMode.HighResolution)
-    
+
+    # ตั้งค่าความละเอียดการพิมพ์ (300 หรือ 600 DPI) และ log ค่า DPI จริงที่ไดรเวอร์ยอมรับ
+    print_dpi = normalize_print_dpi(config_data.get("print_dpi", 300))
+    try:
+        printer.setResolution(print_dpi)
+        logger.info(
+            "ตั้งค่าความละเอียดพิมพ์ (%s): requested=%d DPI, driver_accepted=%d DPI",
+            printer_name,
+            print_dpi,
+            printer.resolution(),
+        )
+    except Exception as e:
+        logger.warning(f"ไม่สามารถตั้งค่า printer.setResolution({print_dpi}) ได้: {e}")
+
     # 3. ตั้งค่าขนาดกระดาษ (Paper Size)
     paper_size_str = config_data.get("paper_size", "A4")
     if "A4" in paper_size_str:
@@ -115,6 +195,9 @@ def silent_print_photo(image_path: str, config_data: dict) -> bool:
         printer.setPageOrientation(QPageLayout.Orientation.Landscape)
     else:
         printer.setPageOrientation(QPageLayout.Orientation.Portrait)
+
+    # ย่อสำเนาภาพหาก Master ใหญ่เกินขนาดที่จำเป็นสำหรับ paper_size + print_dpi (กัน Spooler ค้าง)
+    image = prepare_image_for_spool(image, paper_size_str, print_dpi)
     
     # 4. ตั้งค่าจำนวนแผ่น (Copies)
     copies = int(config_data.get("print_copies", 1))

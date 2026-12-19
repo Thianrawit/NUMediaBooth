@@ -53,3 +53,29 @@
 - ปรับเวอร์ชันเป็น `v2.0` ใน `auto_updater.py`, `auto_updater2.py`, `can.md`
 - อัปเดตไฟล์ตัวติดตั้ง `setup.iss` (`AppVersion=2.0`, `OutputBaseFilename=NUMediaBooth_Installer_v2.0`, วันที่ `19/12/2569`) พร้อมให้ผู้ใช้กด Build ต่อใน Inno Setup
 - เตรียม commit และ push ขึ้น `origin/main` บน GitHub (`Thianrawit/NUMediaBooth`)
+
+---
+
+## ปรับปรุงเพิ่มเติม (NV12 Priority & Camera Troubleshoot Dialog)
+- `camera_utils.py`: ปรับเกณฑ์ `auto_max` ให้เลือกกลุ่ม FPS ลื่น (`>= 24` หรือ `== 0`) ก่อนกลุ่มช้า (`< 15`) และจัดอันดับ PixelFormat เป็น `Format_NV12` > `Format_YUYV`/`Format_UYVY` (เฉพาะ `>= 24fps`) > `Format_YUV420P` > `Format_Jpeg` (MJPEG) โดยยังคง MJPEG ไว้ครบใน Dropdown
+- `ui/setting_widget.py`: เพิ่มข้อความลิงก์ `คำแนะนำการแก้ไข` ใต้ `combo_camera_resolution` และคลาส `CameraTroubleshootDialog` (โทน Dark/Orange) อธิบายวิธีแก้ 4 อาการหลัก
+- `tests/test_v2_upgrades.py`: เพิ่มเคสทดสอบลำดับ NV12 vs MJPEG + fallback (5fps / 640x480 / YUYV <24fps) และ `CameraTroubleshootDialog` — รันผ่าน 11/11 เคส
+
+---
+
+## อัปเกรดระบบความละเอียดภาพ (600 DPI Canvas-First) & ความละเอียดการพิมพ์ (300/600 DPI)
+- `config_manager.py`: เพิ่ม `"print_dpi": 300` และ `"export_dpi": 600` ใน `DEFAULT_CONFIG`
+- `image_composer.py`: เพิ่ม `compute_target_canvas_size()` และพารามิเตอร์ `target_dpi: int = 600` ใน `merge_photobooth()` — ขยาย Canvas เป็น `2400x3600` (หรือ `3600x2400` แนวนอน; คงต้นฉบับถ้าใหญ่กว่า) ก่อนวางรูปถ่ายบุคคลด้วยการสเกลพิกัด Slot อัตโนมัติ (ไม่แตะ `.json` เดิม) แล้วค่อยขยายกรอบ PNG ทับด้วย `LANCZOS` พร้อมฝัง `dpi=(target_dpi, target_dpi)` และ sRGB ICC profile
+- `ui/main_window.py`: ส่ง `export_dpi` จาก `ConfigManager` เข้า `ImageProcessorThread` -> `merge_photobooth(..., target_dpi=export_dpi)`
+- `ui/setting_widget.py`: เพิ่ม `combo_print_dpi` (`300 DPI` / `600 DPI`) ใน Group 3 (เครื่องปริ้นเตอร์) + บันทึก/โหลดค่า `"print_dpi"` และเพิ่มแจ้งเตือน `QMessageBox.information` แบบไม่บล็อกการทำงานเมื่อนำเข้ากรอบรูปความละเอียดต่ำกว่า `1200x1800 px`
+- `printer_module.py`: เพิ่ม `normalize_print_dpi()`, `compute_spool_target_size()`, `prepare_image_for_spool()` ตั้งค่า `printer.setResolution(print_dpi)` (log ค่า DPI ที่ไดรเวอร์ยอมรับ) และย่อสำเนาภาพด้วย `SmoothTransformation` เมื่อ Master ใหญ่กว่าขนาดกระดาษ @ `print_dpi` เพื่อลด Spool Data กัน Spooler ค้างบนเครื่อง Inkjet
+- `gdrive_module.py`: ปรับ `prepare_upload_jpeg_payload()` (quality 89, sRGB, `optimize=True`) พร้อม auto-fallback ลดเป็น `quality=82` เมื่อขนาดเกิน 4.5 MB (`MAX_GAS_UPLOAD_BYTES`) และ log ขนาด KB/MB จริง
+- `tests/test_v2_upgrades.py`: เพิ่มเคสทดสอบ 600 DPI canvas scaling + ความคมชัด Slot (`1200x1800` และ `400x600`), `printer_module` DPI & spool scaling, และ `gdrive_module` 2400x3600 adaptive JPEG — รันผ่าน 14/14 เคส (`OK`)
+
+---
+
+## Release Prep v2.1, PyInstaller Build & GitHub Push
+- ปรับเวอร์ชันเป็น `v2.1` ใน `auto_updater.py`, `auto_updater2.py`, `can.md` และ `setup.iss` (`AppVersion=2.1`, `OutputBaseFilename=NUMediaBooth_Installer_v2.1`, วันที่ `20/12/2569`)
+- Unit Tests (`tests/test_v2_upgrades.py`): ผ่าน 14/14 เคส (`OK`)
+- รัน `python -m PyInstaller --clean -y Photobooth_Numedia.spec` สำเร็จ (`dist\Photobooth_Numedia\Photobooth_Numedia.exe`)
+- Commit & Push การแก้ไขรอบ NV12 priority + Camera Troubleshoot Dialog + 600 DPI Canvas-First + 300/600 DPI Print + Adaptive JPEG + Version v2.1 ขึ้น `origin/main` บน GitHub
